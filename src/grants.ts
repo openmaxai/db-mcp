@@ -299,7 +299,8 @@ export async function runGrantCheck(
   const refuse = cfg.grantCheck === 'refuse';
   const outcome = refuse
     ? 'db-mcp refuses to start (DB_MCP_GRANT_CHECK=refuse).'
-    : 'Starting anyway because DB_MCP_GRANT_CHECK=warn: only DBHub\'s classifier and read-only transaction stand between the agent and a write, and they can be bypassed.';
+    : 'Starting anyway because DB_MCP_GRANT_CHECK=warn (the default): db-mcp still only runs read-only SQL, but without a read-only account ' +
+      'only DBHub\'s classifier, its read-only transaction and db-mcp\'s comment ban stand between the agent and a write; they are best effort, not a guarantee.';
   const report = (m: string) => (refuse ? log.error(m) : log.warn(m));
 
   let info: GrantInfo;
@@ -320,6 +321,6 @@ export async function runGrantCheck(
   const parts: string[] = [];
   if (a.offending.length) parts.push(`The database account has privileges beyond read-only: ${a.offending.join(', ')}.`);
   if (a.unverifiable.length) parts.push(`The account's privileges could not be fully verified: ${a.unverifiable.join('; ')}.`);
-  report(`${parts.join(' ')} ${outcome} ${FIX_HINT}${refuse ? ', or set DB_MCP_GRANT_CHECK=warn to start anyway' : ''}.`);
+  report(`${parts.join(' ')} ${outcome} ${FIX_HINT}${refuse ? ', or set DB_MCP_GRANT_CHECK=warn to start anyway' : ', or set DB_MCP_GRANT_CHECK=refuse to refuse such accounts'}.`);
   return !refuse;
 }

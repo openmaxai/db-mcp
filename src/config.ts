@@ -34,10 +34,13 @@ export type GrantCheckMode = (typeof GRANT_CHECK_MODES)[number];
  * What happens when the startup privilege check (grants.ts) finds an account
  * that can write, or can not confirm that it is read-only.
  *
- * PENDING OWNER CONFIRMATION: the plan (Q4) asked for "warn only"; this
- * version refuses by default. To switch the default, change this one line.
+ * Default `warn`, by owner decision: an account that can write may connect,
+ * and db-mcp still only offers reads (DBHub readonly, comment ban, row cap,
+ * timeouts). Without a read-only account those layers are best effort, not a
+ * hard boundary, so the account is reported once on stderr. `refuse` (exit 2)
+ * is the opt-in for strict deployments.
  */
-export const DEFAULT_GRANT_CHECK: GrantCheckMode = 'refuse';
+export const DEFAULT_GRANT_CHECK: GrantCheckMode = 'warn';
 
 export interface Config {
   type: DbType;

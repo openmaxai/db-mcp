@@ -49,7 +49,7 @@ describe.skipIf(!enabled)('db-mcp against MariaDB', () => {
     expect(r.stderr).toContain('privilege check passed');
   });
 
-  it('refuse: write privileges granted TO PUBLIC are seen, so the SELECT-only account is refused', async () => {
+  it('refuse (opt-in): write privileges granted TO PUBLIC are seen, so the SELECT-only account is refused', async () => {
     const db = info!.database;
     const root = await rootConn();
     try {
@@ -73,7 +73,7 @@ describe.skipIf(!enabled)('db-mcp against MariaDB', () => {
       await ro.end();
     }
 
-    const r = await startupExit(env());
+    const r = await startupExit({ ...env(), DB_MCP_GRANT_CHECK: 'refuse' });
     expect(r.started).toBe(false);
     expect(r.code).toBe(2);
     expect(r.stderr).toContain(`privileges beyond read-only: INSERT ON \`${db}\`.* (granted to PUBLIC), DELETE ON \`${db}\`.* (granted to PUBLIC)`);

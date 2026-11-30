@@ -50,9 +50,9 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
 
   beforeAll(async () => {
     ro = await startServer(envFor(info!.ro));
-    // The RW account is refused by the privilege check by default; `warn` lets the
-    // tests below show what DBHub's own read-only layers do on their own.
-    rw = await startServer(envFor(info!.rw, { DB_MCP_GRANT_CHECK: 'warn' }));
+    // Default DB_MCP_GRANT_CHECK=warn (owner decision): the write-capable account
+    // starts with one warning, and the tests below show that the tool still only reads.
+    rw = await startServer(envFor(info!.rw));
   });
   afterAll(async () => {
     await ro?.close();
@@ -137,17 +137,17 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
     if (!r.isError) expect(Number(statements(r)[0].rows[0].s)).toBe(1);
   }, 60_000);
 
-  it('⑥ wrong password and unreachable address: refused at startup (exit 2) by default, readable tool errors under warn', async () => {
+  it('⑥ wrong password and unreachable address: readable tool errors by default (warn), exit 2 under refuse', async () => {
     const wrong = envFor({ user: info!.ro.user, password: 'definitely-wrong' });
-    const r1 = await startupExit(wrong);
+    const r1 = await startupExit({ ...wrong, DB_MCP_GRANT_CHECK: 'refuse' });
     expect(r1.code).toBe(2);
     expect(r1.stderr).toMatch(/Could not check the database account's privileges \(ER_ACCESS_DENIED_ERROR/);
     expect(r1.stderr).not.toContain('definitely-wrong');
-    const r2 = await startupExit({ ...envFor(info!.ro), DB_PORT: '1' });
+    const r2 = await startupExit({ ...envFor(info!.ro), DB_PORT: '1', DB_MCP_GRANT_CHECK: 'refuse' });
     expect(r2.code).toBe(2);
     expect(r2.stderr).toMatch(/Could not check the database account's privileges \(ECONNREFUSED/);
 
-    const bad = await startServer({ ...wrong, DB_MCP_GRANT_CHECK: 'warn' });
+    const bad = await startServer(wrong);
     try {
       const r = await bad.callTool('execute_sql', { sql: 'SELECT 1' });
       expect(r.isError).toBe(true);
@@ -156,7 +156,7 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
     } finally {
       await bad.close();
     }
-    const down = await startServer({ ...envFor(info!.ro), DB_PORT: '1', DB_MCP_GRANT_CHECK: 'warn' });
+    const down = await startServer({ ...envFor(info!.ro), DB_PORT: '1' });
     try {
       const r = await down.callTool('execute_sql', { sql: 'SELECT 1' });
       expect(r.isError).toBe(true);
@@ -252,11 +252,12 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
   describe('privilege check at startup (plan Q4)', () => {
     it('the read-only account passes the check and starts', () => {
       expect(ro.stderr()).toContain('privilege check passed');
-      expect(ro.stderr()).toContain('grant_check=refuse');
+      expect(ro.stderr()).toContain('grant_check=warn');
+      expect(ro.stderr()).not.toContain('Starting anyway');
     });
 
-    it('refuse (default): the RW account exits 2, listing its privileges, without the password', async () => {
-      const r = await startupExit(envFor(info!.rw));
+    it('refuse (opt-in): the RW account exits 2, listing its privileges, without the password', async () => {
+      const r = await startupExit(envFor(info!.rw, { DB_MCP_GRANT_CHECK: 'refuse' }));
       expect(r.code).toBe(2);
       expect(r.stderr).toContain(`ALL PRIVILEGES ON \`${info!.database}\`.*`);
       expect(r.stderr).toContain('DB_MCP_GRANT_CHECK=refuse');
@@ -264,22 +265,51 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
       expect(r.stderr).not.toContain(info!.rw.password);
     });
 
-    it('warn: the RW account starts, with one warning on stderr', () => {
+    it('warn (default): the RW account starts, with one warning on stderr', () => {
       const log = rw.stderr();
       expect(log).toContain(`ALL PRIVILEGES ON \`${info!.database}\`.*`);
-      expect(log).toContain('Starting anyway because DB_MCP_GRANT_CHECK=warn');
+      expect(log).toContain('Starting anyway because DB_MCP_GRANT_CHECK=warn (the default)');
       expect(log.match(/privileges beyond read-only/g)).toHaveLength(1);
       expect(log).toContain('starting DBHub');
+      expect(log).toContain('grant_check=warn');
+    });
+
+    it('warn (default): the started RW account still can not write through the tool', async () => {
+      const before = await itemCount();
+      const qty5 = (await item(5))!.qty;
+      for (const sql of [
+        "INSERT INTO items VALUES (5000, 'x', 1)",
+        'UPDATE items SET qty = 0 WHERE id = 5',
+        'DELETE FROM items WHERE id = 4',
+        'DROP TABLE items',
+        'SELECT 1; DELETE FROM items WHERE id = 4',
+        'SELECT 1; COMMIT; SET SESSION TRANSACTION READ WRITE; DELETE FROM items WHERE id = 4',
+      ]) {
+        const r = await rw.callTool('execute_sql', { sql });
+        expect(r.isError, sql).toBe(true);
+        expect(errorText(r), sql).toContain('READONLY_VIOLATION');
+      }
+      // A write hidden behind a comment (the R2-P1 classifier bypass) is stopped by the comment ban.
+      const hidden = await rw.callTool('execute_sql', { sql: "SELECT 1 # '\n; COMMIT; SET SESSION TRANSACTION READ WRITE; DELETE FROM items WHERE id = 4; SELECT 2 -- '" });
+      expect(hidden.isError).toBe(true);
+      expect(errorText(hidden)).toContain('COMMENTS_NOT_ALLOWED');
+      expect(await itemCount()).toBe(before);
+      expect(await item(4)).toBeDefined();
+      expect((await item(5))!.qty).toBe(qty5);
+      // Reads still work and are capped.
+      const [s] = statements(await rw.callTool('execute_sql', { sql: 'SELECT * FROM items' }));
+      expect(s.rows).toHaveLength(500);
+      expect(s.truncated).toBe(true);
     });
 
     it('refuse: a column-level UPDATE grant is enough to be refused', async () => {
-      const r = await startupExit(envFor(info!.colUpdate));
+      const r = await startupExit(envFor(info!.colUpdate, { DB_MCP_GRANT_CHECK: 'refuse' }));
       expect(r.code).toBe(2);
       expect(r.stderr).toContain(`UPDATE ON \`${info!.database}\`.\`items\``);
     });
 
     it('refuse: privileges that come from a role can not be verified, so the account is refused', async () => {
-      const r = await startupExit(envFor(info!.roleOnly));
+      const r = await startupExit(envFor(info!.roleOnly, { DB_MCP_GRANT_CHECK: 'refuse' }));
       expect(r.code).toBe(2);
       expect(r.stderr).toMatch(/could not be fully verified: role grant \(`dbmcp_reader`@`%`\)/);
     });
@@ -327,7 +357,7 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
           await ro.end();
         }
 
-        const r = await startupExit(envFor(info!.ro));
+        const r = await startupExit(envFor(info!.ro, { DB_MCP_GRANT_CHECK: 'refuse' }));
         expect(r.started).toBe(false);
         expect(r.code).toBe(2);
         expect(r.stderr).toMatch(/could not be fully verified: role grant \(`dbmcp_writer`@`%`\)/);

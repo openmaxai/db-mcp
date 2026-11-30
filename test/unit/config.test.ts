@@ -51,15 +51,17 @@ describe('loadConfig', () => {
       user: 'readonly_user',
       password: PASSWORD,
       sslmode: 'require',
-      grantCheck: 'refuse',
+      grantCheck: 'warn',
     });
   });
 
-  it('DB_MCP_GRANT_CHECK: refuse (default) or warn, anything else is a config error', () => {
-    expect(DEFAULT_GRANT_CHECK).toBe('refuse');
+  it('DB_MCP_GRANT_CHECK: warn (default, owner decision) or refuse (opt-in), anything else is a config error', () => {
+    expect(DEFAULT_GRANT_CHECK).toBe('warn');
+    expect(loadConfig(base).grantCheck).toBe('warn');
+    expect(loadConfig({ ...base, DB_MCP_GRANT_CHECK: '' }).grantCheck).toBe('warn');
     expect(loadConfig({ ...base, DB_MCP_GRANT_CHECK: 'WARN' }).grantCheck).toBe('warn');
     expect(loadConfig({ ...base, DB_MCP_GRANT_CHECK: ' refuse ' }).grantCheck).toBe('refuse');
-    expect(loadConfig({ ...base, DB_MCP_GRANT_CHECK: '' }).grantCheck).toBe('refuse');
+    expect(loadConfig({ ...base, DB_MCP_GRANT_CHECK: 'REFUSE' }).grantCheck).toBe('refuse');
     expect(problems({ ...base, DB_MCP_GRANT_CHECK: 'off' })).toEqual(['DB_MCP_GRANT_CHECK must be one of refuse | warn (got "off")']);
   });
 

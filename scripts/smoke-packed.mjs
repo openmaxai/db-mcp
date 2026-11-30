@@ -4,9 +4,10 @@
 // Usage: node scripts/smoke-packed.mjs <path-to-installed-bin>
 // Spawns the stdio MCP server with dummy config (a public documentation IP, so
 // no DNS lookup). The startup privilege check cannot reach that address (it
-// gives up after the 15 s connect timeout), so the smoke runs with
-// DB_MCP_GRANT_CHECK=warn: the check is attempted (exercising the packed
+// gives up after the 15 s connect timeout); under the default
+// DB_MCP_GRANT_CHECK=warn the check is attempted (exercising the packed
 // mysql2 import) and the server then starts; DBHub itself connects lazily.
+// An inherited DB_MCP_GRANT_CHECK is dropped so the smoke runs the default.
 // sends `initialize` + `tools/list` over stdin, and asserts both
 // JSON-RPC responses arrive and are well-formed (initialize: jsonrpc 2.0,
 // dated protocolVersion, serverInfo name/version, tools capability;
@@ -23,13 +24,13 @@ if (!bin) {
 const EXPECT_NAME = 'DBHub MCP Server';
 const EXPECT_TOOLS = ['execute_sql', 'search_objects'];
 
+const { DB_MCP_GRANT_CHECK: _inherited, ...inherited } = process.env;
 const env = {
-  ...process.env,
+  ...inherited,
   DB_HOST: '203.0.113.10',
   DB_NAME: 'smoke',
   DB_USER: 'smoke',
   DB_PASSWORD: 'dummy',
-  DB_MCP_GRANT_CHECK: 'warn',
 };
 
 const child = spawn(process.execPath, [bin], { env, stdio: ['pipe', 'pipe', 'inherit'] });

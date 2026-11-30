@@ -78,7 +78,8 @@ export async function main(opts: MainOptions = {}): Promise<number> {
   }
 
   // The account's privileges are the hard write boundary: check them before
-  // DBHub starts (exit 2 under DB_MCP_GRANT_CHECK=refuse, see grants.ts).
+  // DBHub starts (default warn logs once; exit 2 only under the opt-in
+  // DB_MCP_GRANT_CHECK=refuse, see grants.ts).
   if (!(await runGrantCheck(cfg, connectHost, log, opts.fetchGrants))) return 2;
 
   const dbhub = resolveDbhub();

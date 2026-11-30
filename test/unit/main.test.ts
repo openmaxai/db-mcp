@@ -120,10 +120,12 @@ describe('privilege check at startup', () => {
   const publicDns: LookupFn = async () => [{ address: '1.1.1.1', family: 4 }];
   const env = { DB_HOST: 'db.example.com', DB_NAME: 'shop', DB_USER: 'u', DB_PASSWORD: PASSWORD };
 
-  it('refuse (default): a write-capable account exits 2 before DBHub starts; the password is never printed', async () => {
+  const refuse = { ...env, DB_MCP_GRANT_CHECK: 'refuse' };
+
+  it('refuse (opt-in): a write-capable account exits 2 before DBHub starts; the password is never printed', async () => {
     let seenHost = '';
     const code = await main({
-      env,
+      env: refuse,
       lookup: publicDns,
       fetchGrants: async (_cfg, host) => {
         seenHost = host;
@@ -141,7 +143,7 @@ describe('privilege check at startup', () => {
 
   it('refuse: a connection error during the check exits 2; a password echoed in the driver error is redacted', async () => {
     const code = await main({
-      env,
+      env: refuse,
       lookup: publicDns,
       fetchGrants: async () => {
         throw Object.assign(new Error(`boom ${PASSWORD}`), { code: 'ECONNREFUSED' });

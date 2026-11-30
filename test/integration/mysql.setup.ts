@@ -7,9 +7,9 @@
  *   wait up to DB_MCP_IT_WAIT_MS, default 300000, for it to accept connections).
  *
  * Creates database `dbmcp_it` with a 1000-row table and these accounts:
- * a read-only one, a read-write one (refused by the startup privilege check;
- * started with DB_MCP_GRANT_CHECK=warn to exercise DBHub's own read-only
- * layers), a read-only one whose password contains @:/#'" and ${...}, one
+ * a read-only one, a read-write one (started under the default
+ * DB_MCP_GRANT_CHECK=warn to show that the tool still only reads; exits 2
+ * under the opt-in refuse), a read-only one whose password contains @:/#'" and ${...}, one
  * with a column-level UPDATE and one whose SELECT comes from a role.
  *
  * MariaDB (for `GRANT ... TO PUBLIC`, MariaDB 10.11+):
