@@ -1,7 +1,7 @@
 import toml from '@iarna/toml';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../../src/config.js';
-import { GUARDRAILS, buildToml, tomlString } from '../../src/toml.js';
+import { GUARDRAILS, buildToml, dbhubHost, tomlString } from '../../src/toml.js';
 
 const PASSWORD = `p@ss:/#'"w0rd\${HOME}\\`;
 const cfg = loadConfig({
@@ -90,6 +90,13 @@ describe('buildToml', () => {
     const c = loadConfig({ ...{ DB_HOST: 'db.example.com', DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: 'p' }, DB_PORT: '3307', DB_SSLMODE: 'disable' });
     const d = parse(buildToml(c, { connectHost: '93.184.216.34' }));
     expect(d.sources[0]).toMatchObject({ host: '93.184.216.34', port: 3307, sslmode: 'disable' });
+  });
+
+  it('writes a pinned IPv6 address in brackets (DBHub puts host into a DSN unbracketed)', () => {
+    const d = parse(buildToml(cfg, { connectHost: '2606:2800:220:1::1' }));
+    expect(d.sources[0].host).toBe('[2606:2800:220:1::1]');
+    expect(dbhubHost('93.184.216.34')).toBe('93.184.216.34');
+    expect(dbhubHost('::ffff:93.184.216.34')).toBe('[::ffff:93.184.216.34]');
   });
 
   it('cannot be influenced by guardrail-looking env vars', () => {

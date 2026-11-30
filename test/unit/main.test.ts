@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LookupFn } from '../../src/host-guard.js';
-import { main } from '../../src/main.js';
+import { loadConfig } from '../../src/config.js';
+import { main, resolveConnectHost } from '../../src/main.js';
+import { buildToml } from '../../src/toml.js';
 import { clearSecrets } from '../../src/redact.js';
 
 const PASSWORD = `p@ss:/#'"w0rd`;
@@ -63,5 +65,53 @@ describe('main (startup failures)', () => {
     const code = await main({ env: { DB_HOST: 'nx.example.com', DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: PASSWORD }, lookup: dns });
     expect(code).toBe(2);
     expect(stderr.join('')).toMatch(/could not be resolved \(ENOTFOUND\)/);
+  });
+});
+
+describe('DNS pinning (rebinding)', () => {
+  /** First answer public, every later answer loopback: a rebinding name. */
+  function rebinding(first: { address: string; family: number }[]): LookupFn & { calls: number } {
+    const fn = (async () => {
+      fn.calls++;
+      return fn.calls === 1 ? first : [{ address: '127.0.0.1', family: 4 }];
+    }) as unknown as LookupFn & { calls: number };
+    fn.calls = 0;
+    return fn;
+  }
+  const env = { DB_HOST: 'rebind.example.com', DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: PASSWORD };
+
+  it('AAAA-only name: the TOML gets the checked IPv6 address, not the name; DNS is asked once', async () => {
+    const lookup = rebinding([{ address: '2606:4700:4700::1111', family: 6 }]);
+    const host = await resolveConnectHost('rebind.example.com', { lookup });
+    expect(host).toBe('2606:4700:4700::1111');
+    const text = buildToml(loadConfig(env), { connectHost: host });
+    expect(text).toContain('host = "[2606:4700:4700::1111]"');
+    expect(text).not.toContain('rebind.example.com');
+    expect(lookup.calls).toBe(1);
+  });
+
+  it('mixed A + AAAA: the TOML gets the checked IPv4 address', async () => {
+    const lookup = rebinding([
+      { address: '2606:4700:4700::1111', family: 6 },
+      { address: '1.1.1.1', family: 4 },
+    ]);
+    const host = await resolveConnectHost('rebind.example.com', { lookup });
+    expect(host).toBe('1.1.1.1');
+    expect(buildToml(loadConfig(env), { connectHost: host })).toContain('host = "1.1.1.1"');
+    expect(lookup.calls).toBe(1);
+  });
+
+  it('a public IPv4 literal is used as is, without DNS', async () => {
+    const lookup = rebinding([]);
+    await expect(resolveConnectHost('1.1.1.1', { lookup })).resolves.toBe('1.1.1.1');
+    expect(lookup.calls).toBe(0);
+  });
+
+  it('verify-full is refused at startup (exit 2), before any DNS lookup', async () => {
+    const lookup = rebinding([{ address: '1.1.1.1', family: 4 }]);
+    const code = await main({ env: { ...env, DB_SSLMODE: 'verify-full' }, lookup });
+    expect(code).toBe(2);
+    expect(stderr.join('')).toMatch(/DB_SSLMODE=verify-full is not supported in this version/);
+    expect(lookup.calls).toBe(0);
   });
 });

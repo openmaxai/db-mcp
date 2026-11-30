@@ -1,4 +1,5 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
@@ -153,7 +154,7 @@ describe('launchDbhub (real DBHub, lazy source, no network)', () => {
     const p = writeConfig(cfg, {}, base);
     prepared.push(p);
     const stderr: string[] = [];
-    const child = launchDbhub(cfg, p, { stdio: 'pipe', stderr: (s) => stderr.push(s), parentEnv: { PATH: process.env.PATH } });
+    const child = launchDbhub(cfg, p, { stderr: (s) => stderr.push(s), parentEnv: { PATH: process.env.PATH } });
     try {
       const c = rpc(child);
       const init = await c.request('initialize', {
@@ -179,6 +180,50 @@ describe('launchDbhub (real DBHub, lazy source, no network)', () => {
     expect(log).not.toContain(encodeURIComponent(PASSWORD));
     expect(log).not.toContain('ro_user_x');
     expect(log).toMatch(/mysql:\/\/\*\*\*@203\.0\.113\.10:3306/);
+  }, 30_000);
+});
+
+describe('DBHub connects to the pinned address, never the host name', () => {
+  // A TCP listener standing in for MySQL: it records the peer and hangs up,
+  // so the tool call fails, but only after DBHub connected to *this* address.
+  async function listener(host: string) {
+    const peers: string[] = [];
+    const srv = net.createServer((sock) => {
+      peers.push(sock.remoteAddress ?? '?');
+      sock.destroy();
+    });
+    await new Promise<void>((r) => srv.listen(0, host, () => r()));
+    return { srv, port: (srv.address() as net.AddressInfo).port, peers };
+  }
+
+  it.each([
+    ['IPv6 (AAAA-only name)', '::1'],
+    ['IPv4', '127.0.0.1'],
+  ])('%s: the generated TOML makes DBHub dial the address', async (_label, addr) => {
+    const l = await listener(addr);
+    try {
+      // `.invalid` never resolves (RFC 6761): if DBHub used the name, it could not connect at all.
+      const c = loadConfig({ DB_HOST: 'db.rebind.invalid', DB_PORT: String(l.port), DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: 'p' });
+      const p = writeConfig(c, { connectHost: addr }, base);
+      prepared.push(p);
+      expect(readFileSync(p.file, 'utf8')).not.toContain('rebind.invalid');
+      const child = launchDbhub(c, p, { stderr: () => {}, parentEnv: { PATH: process.env.PATH } });
+      try {
+        const r = rpc(child);
+        await r.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'unit', version: '0' } });
+        r.notify('notifications/initialized');
+        const res = await r.request('tools/call', { name: 'execute_sql', arguments: { sql: 'SELECT 1' } });
+        expect(res.result.isError).toBe(true);
+        expect(JSON.stringify(res.result)).not.toMatch(/ENOTFOUND|EAI_AGAIN/);
+        expect(l.peers.length).toBeGreaterThan(0);
+        expect(l.peers.every((a) => a === addr || a === `::ffff:${addr}`)).toBe(true);
+      } finally {
+        child.kill('SIGTERM');
+        await new Promise((r) => child.once('exit', r));
+      }
+    } finally {
+      l.srv.close();
+    }
   }, 30_000);
 });
 

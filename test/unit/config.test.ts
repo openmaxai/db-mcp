@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ConfigError, DB_TYPES, SUPPORTED_ENV_KEYS, describeConfig, hostSyntaxProblem, loadConfig } from '../../src/config.js';
+import { ConfigError, DB_TYPES, SUPPORTED_ENV_KEYS, VERIFY_FULL_UNSUPPORTED, describeConfig, hostSyntaxProblem, loadConfig } from '../../src/config.js';
 
 const PASSWORD = `p@ss:/#'"w0rd\${HOME}`;
 const base = {
@@ -61,9 +61,9 @@ describe('loadConfig', () => {
   });
 
   it('accepts an explicit port and sslmode', () => {
-    const c = loadConfig({ ...base, DB_PORT: '13306', DB_SSLMODE: 'verify-full' });
+    const c = loadConfig({ ...base, DB_PORT: '13306', DB_SSLMODE: 'Require' });
     expect(c.port).toBe(13306);
-    expect(c.sslmode).toBe('verify-full');
+    expect(c.sslmode).toBe('require');
     expect(loadConfig({ ...base, DB_SSLMODE: 'DISABLE' }).sslmode).toBe('disable');
   });
 
@@ -81,10 +81,17 @@ describe('loadConfig', () => {
     expect(problems({ ...base, DB_TYPE: 'oracle' })[0]).toMatch(/^DB_TYPE must be one of mysql/);
   });
 
-  it('rejects sslmode values outside disable | require | verify-full', () => {
+  it('rejects sslmode values outside disable | require', () => {
     for (const m of ['verify-ca', 'prefer', 'true']) {
-      expect(problems({ ...base, DB_SSLMODE: m })[0]).toMatch(/^DB_SSLMODE must be one of disable \| require \| verify-full/);
+      expect(problems({ ...base, DB_SSLMODE: m })[0]).toMatch(/^DB_SSLMODE must be one of disable \| require \(got/);
     }
+  });
+
+  it('refuses verify-full with an explanation (it can not be combined with the pinned address)', () => {
+    for (const m of ['verify-full', 'VERIFY-FULL', ' verify-full ']) {
+      expect(problems({ ...base, DB_SSLMODE: m })).toEqual([VERIFY_FULL_UNSUPPORTED]);
+    }
+    expect(VERIFY_FULL_UNSUPPORTED).toMatch(/not supported in this version.*DNS rebinding.*DB_SSLMODE=require/);
   });
 
   it('lists every missing required value at once', () => {

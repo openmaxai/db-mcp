@@ -95,8 +95,6 @@ export function childEnv(cfg: Config, parent: Record<string, string | undefined>
 }
 
 export interface LaunchOptions {
-  /** stdin/stdout of DBHub. 'inherit' (default) for the real server; tests use 'pipe'. */
-  stdio?: 'inherit' | 'pipe';
   /** Where DBHub's (redacted) stderr goes. */
   stderr?: (s: string) => void;
   parentEnv?: Record<string, string | undefined>;
@@ -104,11 +102,11 @@ export interface LaunchOptions {
 
 export function launchDbhub(cfg: Config, prepared: PreparedConfig, opts: LaunchOptions = {}): ChildProcess {
   const { bin } = resolveDbhub();
-  const io = opts.stdio ?? 'inherit';
   const child = spawn(process.execPath, [bin, '--transport', 'stdio', '--config', prepared.file], {
     cwd: prepared.dir,
     env: childEnv(cfg, opts.parentEnv),
-    stdio: [io, io, 'pipe'],
+    // stdin/stdout are piped through the JSON-RPC proxy (proxy.ts) by main().
+    stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
   const write = opts.stderr ?? ((s: string) => process.stderr.write(s));

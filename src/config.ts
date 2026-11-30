@@ -24,7 +24,7 @@ export const DB_TYPES = {
 
 export type DbType = keyof typeof DB_TYPES;
 
-export const SSL_MODES = ['disable', 'require', 'verify-full'] as const;
+export const SSL_MODES = ['disable', 'require'] as const;
 export type SslMode = (typeof SSL_MODES)[number];
 
 export interface Config {
@@ -36,6 +36,19 @@ export interface Config {
   password: string;
   sslmode: SslMode;
 }
+
+/**
+ * Why DB_SSLMODE=verify-full is refused. db-mcp always connects to the IP
+ * address it checked (see host-guard.ts), so DBHub never resolves the name
+ * again. DBHub 2.1.0 cannot be told to verify the certificate against the
+ * original host name while connecting to an IP: its TOML has no TLS server
+ * name option, and mysql2 derives the TLS server name from the connect host.
+ * Connecting by name instead would reopen the DNS-rebinding window.
+ */
+export const VERIFY_FULL_UNSUPPORTED =
+  'DB_SSLMODE=verify-full is not supported in this version: db-mcp connects to the IP address it checked ' +
+  '(to prevent DNS rebinding), and the bundled DBHub cannot then verify the certificate against the host name. ' +
+  'Use DB_SSLMODE=require (encrypted, certificate not verified).';
 
 export const SUPPORTED_ENV_KEYS = [
   'DB_TYPE',
@@ -158,6 +171,8 @@ export function loadConfig(env: Env = process.env): Config {
   let sslmode: SslMode = DEFAULTS.sslmode;
   if ((SSL_MODES as readonly string[]).includes(sslRaw)) {
     sslmode = sslRaw as SslMode;
+  } else if (sslRaw === 'verify-full') {
+    problems.push(VERIFY_FULL_UNSUPPORTED);
   } else {
     problems.push(`DB_SSLMODE must be one of ${SSL_MODES.join(' | ')} (got ${shown(sslRaw)})`);
   }
