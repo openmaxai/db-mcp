@@ -2,11 +2,10 @@
  * Plan §11 integration cases against a real MySQL 8. Run with:
  *   DB_MCP_IT=1 npm run test:integration
  */
-import { spawn } from 'node:child_process';
 import net from 'node:net';
 import mysql from 'mysql2/promise';
-import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
-import { bin, errorText, runner, startServer, statements, type Server } from './helpers.js';
+import { afterAll, afterEach, beforeAll, describe, expect, inject, it } from 'vitest';
+import { bin, errorText, startServer, startupExit, statements, type Server } from './helpers.js';
 
 const info = inject('mysql');
 const enabled = process.env.DB_MCP_IT === '1' && info !== null;
@@ -23,17 +22,6 @@ function envFor(account: { user: string; password: string }, extra: Record<strin
     DB_SSLMODE: 'require',
     ...extra,
   };
-}
-
-/** Start the test runner and wait for it to exit on its own (startup refusal). */
-function startupExit(env: Record<string, string>): Promise<{ code: number | null; stderr: string }> {
-  return new Promise((resolve) => {
-    const child = spawn(process.execPath, [runner], { env: { PATH: process.env.PATH ?? '', ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
-    let err = '';
-    child.stderr!.setEncoding('utf8');
-    child.stderr!.on('data', (d: string) => (err += d));
-    child.on('close', (code) => resolve({ code, stderr: err }));
-  });
 }
 
 async function item(id: number): Promise<{ qty: number } | undefined> {
@@ -296,14 +284,31 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
       expect(r.stderr).toMatch(/could not be fully verified: role grant \(`dbmcp_reader`@`%`\)/);
     });
 
-    it('refuse: server-wide mandatory_roles can not be verified, so even the read-only account is refused', async () => {
-      const db = info!.database;
-      const root = await mysql.createConnection({ host: info!.host, port: info!.port, user: info!.root.user, password: info!.root.password });
-      try {
-        await root.query("DROP ROLE IF EXISTS 'dbmcp_writer'");
-        await root.query("CREATE ROLE 'dbmcp_writer'");
-        await root.query(`GRANT INSERT, DELETE ON \`${db}\`.* TO 'dbmcp_writer'`);
-        await root.query("SET GLOBAL mandatory_roles = 'dbmcp_writer'");
+    describe('server-wide mandatory_roles', () => {
+      const rootConn = () => mysql.createConnection({ host: info!.host, port: info!.port, user: info!.root.user, password: info!.root.password });
+      // A hook, not a finally in the test body: it also runs when the test fails or times out,
+      // so a regression never leaves mandatory_roles set on a reused (DB_MCP_IT_HOST) server.
+      afterEach(async () => {
+        const root = await rootConn();
+        try {
+          await root.query("SET GLOBAL mandatory_roles = ''");
+          await root.query("DROP ROLE IF EXISTS 'dbmcp_writer'");
+        } finally {
+          await root.end();
+        }
+      });
+
+      it('refuse: mandatory_roles can not be verified, so even the read-only account is refused', async () => {
+        const db = info!.database;
+        const root = await rootConn();
+        try {
+          await root.query("DROP ROLE IF EXISTS 'dbmcp_writer'");
+          await root.query("CREATE ROLE 'dbmcp_writer'");
+          await root.query(`GRANT INSERT, DELETE ON \`${db}\`.* TO 'dbmcp_writer'`);
+          await root.query("SET GLOBAL mandatory_roles = 'dbmcp_writer'");
+        } finally {
+          await root.end();
+        }
 
         // The gap: with activate_all_roles_on_login=OFF (default) SHOW GRANTS shows
         // only the account's own SELECT, yet SET ROLE ALL makes INSERT work.
@@ -320,15 +325,12 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
         }
 
         const r = await startupExit(envFor(info!.ro));
+        expect(r.started).toBe(false);
         expect(r.code).toBe(2);
         expect(r.stderr).toMatch(/could not be fully verified: the server sets mandatory_roles \(dbmcp_writer\)/);
         expect(r.stderr).not.toContain('starting DBHub');
-      } finally {
-        await root.query("SET GLOBAL mandatory_roles = ''");
-        await root.query("DROP ROLE IF EXISTS 'dbmcp_writer'");
-        await root.end();
-      }
-      expect(await itemCount()).toBe(1000);
+        expect(await itemCount()).toBe(1000);
+      });
     });
   });
 
