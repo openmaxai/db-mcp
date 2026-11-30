@@ -18,10 +18,10 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm test
-      - name: Integration tests (MySQL 8 via Docker)
+      - name: Integration tests (MySQL 8.4 + MariaDB 11.4 via Docker)
         env:
           DB_MCP_IT: '1'
         run: npm run test:integration
@@ -45,7 +45,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - name: Check MIN_NODE matches package.json engines
         run: |
           ENGINES="$(node -p "require('./package.json').engines.node")"
@@ -70,7 +70,8 @@ jobs:
           mkdir -p "$SMOKE_DIR"
           cd "$SMOKE_DIR"
           npm init -y >/dev/null
-          npm install --engine-strict --omit=dev --no-audit --no-fund "$TARBALL"
+          # Same install as the README's npx config: no optional deps, no install scripts.
+          npm install --engine-strict --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund "$TARBALL"
           node "$GITHUB_WORKSPACE/scripts/smoke-packed.mjs" node_modules/@openmaxai/db-mcp/dist/index.js
 
   # Gate for the release tooling (release.yml never runs on PRs): offline

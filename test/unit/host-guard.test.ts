@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { HostRejectedError, checkHost, forbiddenAddressReason, type LookupFn } from '../../src/host-guard.js';
+import { HostRejectedError, checkHost, forbiddenAddressReason, pinnableAddress, type LookupFn } from '../../src/host-guard.js';
 
 const fakeDns =
   (table: Record<string, string[]>): LookupFn =>
@@ -59,22 +59,39 @@ describe('checkHost', () => {
     'empty.example.com': [],
   });
 
-  it('accepts a public name and pins its first IPv4 address', async () => {
+  it('mixed A + AAAA: pins the first IPv4 address, whatever the answer order', async () => {
     await expect(checkHost('db.example.com', dns)).resolves.toEqual({
       addresses: ['93.184.216.34', '2606:2800:220:1::1'],
-      pinnedIPv4: '93.184.216.34',
+      pinned: '93.184.216.34',
     });
+    const v6first = fakeDns({ 'mixed.example.com': ['2606:2800:220:1::1', '93.184.216.34', '93.184.216.35'] });
+    await expect(checkHost('mixed.example.com', v6first)).resolves.toMatchObject({ pinned: '93.184.216.34' });
+  });
+
+  it('AAAA-only: pins the IPv6 address (never leaves the name for DBHub to resolve)', async () => {
     await expect(checkHost('v6only.example.com', dns)).resolves.toEqual({
       addresses: ['2606:2800:220:1::1'],
-      pinnedIPv4: undefined,
+      pinned: '2606:2800:220:1::1',
     });
+  });
+
+  it('mixed A + AAAA with one private AAAA is rejected', async () => {
+    const d = fakeDns({ 'mix.example.com': ['93.184.216.34', 'fd00:ec2::254'] });
+    await expect(checkHost('mix.example.com', d)).rejects.toThrow(/fd00:ec2::254, a unique local/);
+  });
+
+  it('pinnableAddress prefers IPv4, skips zone-scoped IPv6, else undefined', () => {
+    expect(pinnableAddress(['2606:4700:4700::1111', '1.1.1.1'])).toBe('1.1.1.1');
+    expect(pinnableAddress(['2606:4700:4700::1111'])).toBe('2606:4700:4700::1111');
+    expect(pinnableAddress(['2606:4700:4700::1111%eth0'])).toBeUndefined();
+    expect(pinnableAddress([])).toBeUndefined();
   });
 
   it('accepts a public IPv4 literal without DNS', async () => {
     const noDns: LookupFn = async () => {
       throw new Error('must not be called');
     };
-    await expect(checkHost('8.8.8.8', noDns)).resolves.toEqual({ addresses: ['8.8.8.8'], pinnedIPv4: '8.8.8.8' });
+    await expect(checkHost('8.8.8.8', noDns)).resolves.toEqual({ addresses: ['8.8.8.8'], pinned: '8.8.8.8' });
   });
 
   it.each([

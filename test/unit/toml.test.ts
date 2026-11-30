@@ -1,7 +1,7 @@
 import toml from '@iarna/toml';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../../src/config.js';
-import { GUARDRAILS, buildToml, tomlString } from '../../src/toml.js';
+import { GUARDRAILS, buildToml, dbhubHost, tomlString } from '../../src/toml.js';
 
 const PASSWORD = `p@ss:/#'"w0rd\${HOME}\\`;
 const cfg = loadConfig({
@@ -53,7 +53,7 @@ describe('buildToml', () => {
       database: '${DB_NAME}',
       user: '${DB_USER}',
       password: '${DB_PASSWORD}',
-      sslmode: 'require',
+      sslmode: 'verify-full',
       connection_timeout: 15,
       query_timeout: 30,
       pool_max_connections: 2,
@@ -86,10 +86,18 @@ describe('buildToml', () => {
     expect(text.match(/\$\{DB_PASSWORD\}/g)).toHaveLength(1);
   });
 
-  it('writes the pinned address when given, and the port / sslmode from config', () => {
-    const c = loadConfig({ ...{ DB_HOST: 'db.example.com', DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: 'p' }, DB_PORT: '3307', DB_SSLMODE: 'disable' });
-    const d = parse(buildToml(c, { connectHost: '93.184.216.34' }));
-    expect(d.sources[0]).toMatchObject({ host: '93.184.216.34', port: 3307, sslmode: 'disable' });
+  it('writes the DB_HOST name (the certificate is verified against it; DBHub can only resolve it to the pinned address), port and sslmode', () => {
+    const c = loadConfig({ ...{ DB_HOST: 'db.example.com.', DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: 'p' }, DB_PORT: '3307', DB_SSLMODE: 'disable' });
+    const d = parse(buildToml(c));
+    expect(d.sources[0]).toMatchObject({ host: 'db.example.com', port: 3307, sslmode: 'disable' });
+    const ip = loadConfig({ DB_HOST: '93.184.216.34', DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: 'p', DB_SSLMODE: 'disable' });
+    expect(parse(buildToml(ip)).sources[0].host).toBe('93.184.216.34');
+  });
+
+  it('dbhubHost brackets IPv6 addresses (DBHub puts host into a DSN unbracketed)', () => {
+    expect(dbhubHost('2606:2800:220:1::1')).toBe('[2606:2800:220:1::1]');
+    expect(dbhubHost('93.184.216.34')).toBe('93.184.216.34');
+    expect(dbhubHost('::ffff:93.184.216.34')).toBe('[::ffff:93.184.216.34]');
   });
 
   it('cannot be influenced by guardrail-looking env vars', () => {

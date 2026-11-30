@@ -143,8 +143,12 @@ export const systemLookup: LookupFn = (host) => dns.promises.lookup(host, { all:
 export interface HostCheckResult {
   /** Every address DB_HOST resolved to (all public). */
   addresses: string[];
-  /** The address to connect to when pinning is possible (first IPv4), else undefined. */
-  pinnedIPv4?: string;
+  /**
+   * The checked address DBHub must connect to: the first IPv4 address, else
+   * the first IPv6 address. DBHub never sees the host name, so it can not
+   * resolve it again (no DNS-rebinding window).
+   */
+  pinned: string;
 }
 
 /**
@@ -166,7 +170,7 @@ export async function checkHost(host: string, lookup: LookupFn = systemLookup): 
         `DB_HOST=${bare} is a ${why} address. Only public database addresses are allowed (private networks, loopback and cloud metadata endpoints are blocked).`,
       );
     }
-    return { addresses: [bare], pinnedIPv4: isIP(bare) === 4 ? bare : undefined };
+    return { addresses: [bare], pinned: bare };
   }
 
   let resolved: LookupAddress[];
@@ -189,6 +193,15 @@ export async function checkHost(host: string, lookup: LookupFn = systemLookup): 
       );
     }
   }
-  const v4 = resolved.find((a) => isIP(a.address) === 4);
-  return { addresses: resolved.map((a) => a.address), pinnedIPv4: v4?.address };
+  const pinned = pinnableAddress(resolved.map((a) => a.address));
+  if (!pinned) {
+    // Defensive: every address passed forbiddenAddressReason, so each is an IP.
+    throw new HostRejectedError(`DB_HOST=${bare} did not resolve to a usable IP address.`);
+  }
+  return { addresses: resolved.map((a) => a.address), pinned };
+}
+
+/** First IPv4 address, else first IPv6 address (without a zone id), else undefined. */
+export function pinnableAddress(addresses: string[]): string | undefined {
+  return addresses.find((a) => isIP(a) === 4) ?? addresses.find((a) => isIP(a) === 6 && !a.includes('%'));
 }

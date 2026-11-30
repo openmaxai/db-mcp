@@ -1,5 +1,23 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { ConfigError, DB_TYPES, SUPPORTED_ENV_KEYS, describeConfig, hostSyntaxProblem, loadConfig } from '../../src/config.js';
+import {
+  ConfigError,
+  DB_TYPES,
+  DEFAULT_GRANT_CHECK,
+  REQUIRE_UNSUPPORTED,
+  SUPPORTED_ENV_KEYS,
+  VERIFY_NEEDS_HOST_NAME,
+  describeConfig,
+  hostSyntaxProblem,
+  loadConfig,
+  parseCaBundle,
+} from '../../src/config.js';
+import { CHILD_ONLY_ENV, PASSTHROUGH_ENV } from '../../src/launcher.js';
+
+const CA_BUNDLE = readFileSync(new URL('../fixtures/test-ca-bundle.pem', import.meta.url), 'utf8');
+const CA_PEMS = [...CA_BUNDLE.matchAll(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----\n/g)].map((m) => m[0]);
 
 const PASSWORD = `p@ss:/#'"w0rd\${HOME}`;
 const base = {
@@ -37,12 +55,14 @@ describe('env key naming (platform credential detection)', () => {
       for (const m of src.matchAll(/str\(env, '([A-Z0-9_]+)'\)/g)) found.add(m[1]);
     }
     expect(found.size).toBeGreaterThan(5);
-    for (const k of found) expect(SUPPORTED_ENV_KEYS as readonly string[]).toContain(k);
+    // Variables db-mcp only sets for (or passes through to) the DBHub child are not configuration.
+    const childOnly = new Set<string>([...CHILD_ONLY_ENV, ...PASSTHROUGH_ENV]);
+    for (const k of found) if (!childOnly.has(k)) expect(SUPPORTED_ENV_KEYS as readonly string[]).toContain(k);
   });
 });
 
 describe('loadConfig', () => {
-  it('applies defaults: mysql, port 3306, sslmode require', () => {
+  it('applies defaults: mysql, port 3306, sslmode verify-full, no extra CA', () => {
     expect(loadConfig(base)).toEqual({
       type: 'mysql',
       host: 'db.example.com',
@@ -50,8 +70,19 @@ describe('loadConfig', () => {
       database: 'shop',
       user: 'readonly_user',
       password: PASSWORD,
-      sslmode: 'require',
+      sslmode: 'verify-full',
+      grantCheck: 'warn',
     });
+  });
+
+  it('DB_MCP_GRANT_CHECK: warn (default, owner decision) or refuse (opt-in), anything else is a config error', () => {
+    expect(DEFAULT_GRANT_CHECK).toBe('warn');
+    expect(loadConfig(base).grantCheck).toBe('warn');
+    expect(loadConfig({ ...base, DB_MCP_GRANT_CHECK: '' }).grantCheck).toBe('warn');
+    expect(loadConfig({ ...base, DB_MCP_GRANT_CHECK: 'WARN' }).grantCheck).toBe('warn');
+    expect(loadConfig({ ...base, DB_MCP_GRANT_CHECK: ' refuse ' }).grantCheck).toBe('refuse');
+    expect(loadConfig({ ...base, DB_MCP_GRANT_CHECK: 'REFUSE' }).grantCheck).toBe('refuse');
+    expect(problems({ ...base, DB_MCP_GRANT_CHECK: 'off' })).toEqual(['DB_MCP_GRANT_CHECK must be one of refuse | warn (got "off")']);
   });
 
   it('an empty DB_PORT (form left blank) uses the default port', () => {
@@ -61,10 +92,11 @@ describe('loadConfig', () => {
   });
 
   it('accepts an explicit port and sslmode', () => {
-    const c = loadConfig({ ...base, DB_PORT: '13306', DB_SSLMODE: 'verify-full' });
+    const c = loadConfig({ ...base, DB_PORT: '13306', DB_SSLMODE: 'Verify-Full' });
     expect(c.port).toBe(13306);
     expect(c.sslmode).toBe('verify-full');
     expect(loadConfig({ ...base, DB_SSLMODE: 'DISABLE' }).sslmode).toBe('disable');
+    expect(loadConfig({ ...base, DB_SSLMODE: '' }).sslmode).toBe('verify-full');
   });
 
   it('rejects invalid ports', () => {
@@ -81,10 +113,23 @@ describe('loadConfig', () => {
     expect(problems({ ...base, DB_TYPE: 'oracle' })[0]).toMatch(/^DB_TYPE must be one of mysql/);
   });
 
-  it('rejects sslmode values outside disable | require | verify-full', () => {
+  it('rejects sslmode values outside verify-full | disable', () => {
     for (const m of ['verify-ca', 'prefer', 'true']) {
-      expect(problems({ ...base, DB_SSLMODE: m })[0]).toMatch(/^DB_SSLMODE must be one of disable \| require \| verify-full/);
+      expect(problems({ ...base, DB_SSLMODE: m })[0]).toMatch(/^DB_SSLMODE must be one of verify-full \| disable \(got/);
     }
+  });
+
+  it('refuses require (TLS without certificate verification) with an explanation', () => {
+    for (const m of ['require', 'REQUIRE', ' require ']) {
+      expect(problems({ ...base, DB_SSLMODE: m })).toEqual([REQUIRE_UNSUPPORTED]);
+    }
+    expect(REQUIRE_UNSUPPORTED).toMatch(/not supported.*always verifies.*verify-full.*DB_SSL_CA.*disable/);
+  });
+
+  it('verify-full needs a host name: an IPv4 DB_HOST is refused unless DB_SSLMODE=disable', () => {
+    expect(problems({ ...base, DB_HOST: '8.8.8.8' })).toEqual([VERIFY_NEEDS_HOST_NAME]);
+    expect(problems({ ...base, DB_HOST: '8.8.8.8.' })).toEqual([VERIFY_NEEDS_HOST_NAME]);
+    expect(loadConfig({ ...base, DB_HOST: '8.8.8.8', DB_SSLMODE: 'disable' }).host).toBe('8.8.8.8');
   });
 
   it('lists every missing required value at once', () => {
@@ -107,7 +152,48 @@ describe('loadConfig', () => {
 
   it('ignores env vars that look like guardrail overrides', () => {
     const c = loadConfig({ ...base, MAX_ROWS: '100000', READONLY: 'false', DB_MAX_ROWS: '1', DB_QUERY_TIMEOUT: '999' });
-    expect(Object.keys(c).sort()).toEqual(['database', 'host', 'password', 'port', 'sslmode', 'type', 'user']);
+    expect(Object.keys(c).sort()).toEqual(['database', 'grantCheck', 'host', 'password', 'port', 'sslmode', 'type', 'user']);
+  });
+});
+
+describe('DB_SSL_CA', () => {
+  it('accepts PEM text with one or more certificates', () => {
+    expect(loadConfig({ ...base, DB_SSL_CA: CA_BUNDLE }).sslCa).toEqual(CA_PEMS);
+    expect(loadConfig({ ...base, DB_SSL_CA: CA_PEMS[0] }).sslCa).toEqual([CA_PEMS[0]]);
+  });
+
+  it('accepts a PEM whose newlines a form turned into spaces or a literal \\n', () => {
+    expect(loadConfig({ ...base, DB_SSL_CA: CA_BUNDLE.replace(/\n/g, ' ') }).sslCa).toEqual(CA_PEMS);
+    expect(loadConfig({ ...base, DB_SSL_CA: CA_BUNDLE.replace(/\n/g, '\\n') }).sslCa).toEqual(CA_PEMS);
+    expect(loadConfig({ ...base, DB_SSL_CA: CA_BUNDLE.replace(/\n/g, '\r\n') }).sslCa).toEqual(CA_PEMS);
+  });
+
+  it('accepts the path of a PEM file; an unreadable path is a config error', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'db-mcp-ca-'));
+    try {
+      const file = path.join(dir, 'bundle.pem');
+      writeFileSync(file, CA_BUNDLE);
+      expect(loadConfig({ ...base, DB_SSL_CA: file }).sslCa).toEqual(CA_PEMS);
+      expect(problems({ ...base, DB_SSL_CA: path.join(dir, 'missing.pem') })).toEqual([
+        'DB_SSL_CA must be PEM text or the path of a readable PEM file (could not read the file: ENOENT)',
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects text without a certificate and a corrupted certificate', () => {
+    expect(problems({ ...base, DB_SSL_CA: '-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----' })[0]).toMatch(/contains no PEM certificate/);
+    const broken = CA_PEMS[0].replace(/\n[A-Za-z0-9+/]{10}/, '\n!!!!!!!!!!');
+    expect(problems({ ...base, DB_SSL_CA: broken })).toEqual(['DB_SSL_CA: certificate 1 is not a valid PEM certificate']);
+    expect(parseCaBundle(`${CA_PEMS[0]}${broken}`)).toEqual({ problem: 'DB_SSL_CA: certificate 2 is not a valid PEM certificate' });
+  });
+
+  it('is a config error together with DB_SSLMODE=disable; an empty value means unset', () => {
+    expect(problems({ ...base, DB_SSLMODE: 'disable', DB_SSL_CA: CA_BUNDLE })).toEqual([
+      'DB_SSL_CA is set but DB_SSLMODE=disable: remove DB_SSL_CA, or use DB_SSLMODE=verify-full',
+    ]);
+    expect(loadConfig({ ...base, DB_SSL_CA: '  ' }).sslCa).toBeUndefined();
   });
 });
 
@@ -138,7 +224,8 @@ describe('DB_HOST syntax', () => {
 describe('describeConfig', () => {
   it('never includes the password, user or database name', () => {
     const s = describeConfig(loadConfig(base));
-    expect(s).toBe('type=mysql host=db.example.com port=3306 sslmode=require');
+    expect(s).toBe('type=mysql host=db.example.com port=3306 sslmode=verify-full');
+    expect(describeConfig(loadConfig({ ...base, DB_SSL_CA: CA_BUNDLE }))).toBe('type=mysql host=db.example.com port=3306 sslmode=verify-full ssl_ca=custom(2)');
     expect(s).not.toContain(PASSWORD);
     expect(s).not.toContain('readonly_user');
     expect(s).not.toContain('shop');

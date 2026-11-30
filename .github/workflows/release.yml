@@ -160,7 +160,12 @@ jobs:
 
       - name: Install dependencies
         timeout-minutes: 5
-        run: npm ci
+        # --ignore-scripts: this job holds id-token: write. The only install
+        # scripts in the lockfile are native builds for DBHub's optional Oracle
+        # driver (oracledb), ssh2 and its optional cpu-features (SSH tunnels,
+        # which db-mcp never uses; ssh2 falls back to pure JS) and fsevents
+        # (macOS only). Typecheck, tests and build do not need any of them.
+        run: npm ci --ignore-scripts
 
       - name: Typecheck, unit tests, build
         timeout-minutes: 6

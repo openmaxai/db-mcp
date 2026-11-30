@@ -1,7 +1,11 @@
+import { isIP } from 'node:net';
 import { ConfigError, describeConfig, loadConfig } from './config.js';
-import { HostRejectedError, checkHost, type LookupFn } from './host-guard.js';
+import { runGrantCheck, type FetchGrants } from './grants.js';
+import { HostRejectedError, checkHost, pinnableAddress, systemLookup, type LookupFn } from './host-guard.js';
 import { launchDbhub, resolveDbhub, writeConfig } from './launcher.js';
 import { log } from './logger.js';
+import { startProxy } from './proxy.js';
+import { tlsHost } from './tls.js';
 import { registerSecret } from './redact.js';
 import { GUARDRAILS } from './toml.js';
 import { VERSION } from './version.js';
@@ -10,10 +14,34 @@ export interface MainOptions {
   env?: Record<string, string | undefined>;
   lookup?: LookupFn;
   /**
-   * Skip the public-address check. ONLY for the integration tests, which run
-   * MySQL on localhost; the bin never sets it and no env var can.
+   * Skip the public-address check (the address is still resolved once and
+   * pinned). ONLY for the integration tests, which run MySQL on localhost;
+   * the bin never sets it and no env var can.
    */
   allowPrivateHosts?: boolean;
+  /** Replaces the SHOW GRANTS round trip. ONLY for unit tests; the bin never sets it. */
+  fetchGrants?: FetchGrants;
+}
+
+/**
+ * The IP address db-mcp and DBHub connect to. DB_HOST is resolved exactly
+ * once, here. The check connection dials this address directly; DBHub gets
+ * the name (to verify the certificate against it) but its process can only
+ * resolve the name to this address (dns-pin.ts), so a DNS answer that
+ * changes after the check (DNS rebinding) has no effect.
+ */
+export async function resolveConnectHost(host: string, opts: Pick<MainOptions, 'lookup' | 'allowPrivateHosts'> = {}): Promise<string> {
+  if (!opts.allowPrivateHosts) return (await checkHost(host, opts.lookup)).pinned;
+  const bare = host.replace(/\.$/, '');
+  if (isIP(bare)) return bare;
+  let pinned: string | undefined;
+  try {
+    pinned = pinnableAddress((await (opts.lookup ?? systemLookup)(bare)).map((a) => a.address));
+  } catch (err) {
+    throw new HostRejectedError(`DB_HOST=${bare} could not be resolved (${(err as { code?: string }).code ?? 'ERROR'}).`);
+  }
+  if (!pinned) throw new HostRejectedError(`DB_HOST=${bare} did not resolve to a usable IP address.`);
+  return pinned;
 }
 
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
@@ -35,42 +63,47 @@ export async function main(opts: MainOptions = {}): Promise<number> {
     throw err;
   }
 
-  let connectHost: string | undefined;
-  if (!opts.allowPrivateHosts) {
-    try {
-      const res = await checkHost(cfg.host, opts.lookup);
-      // Connect to the address we checked (no second DNS lookup by DBHub, so
-      // no DNS-rebinding window), except for verify-full, which needs the
-      // host name for certificate verification.
-      if (cfg.sslmode !== 'verify-full' && res.pinnedIPv4 && res.pinnedIPv4 !== cfg.host) {
-        connectHost = res.pinnedIPv4;
-      }
-    } catch (err) {
-      if (err instanceof HostRejectedError) {
-        log.error(err.message);
-        return 2;
-      }
-      throw err;
+  let connectHost: string;
+  try {
+    connectHost = await resolveConnectHost(cfg.host, opts);
+  } catch (err) {
+    if (err instanceof HostRejectedError) {
+      log.error(err.message);
+      return 2;
     }
+    throw err;
   }
 
   if (cfg.sslmode === 'disable') {
     log.warn('DB_SSLMODE=disable: the password and query results are sent over the network unencrypted');
-  } else if (cfg.sslmode === 'require') {
-    log.info('DB_SSLMODE=require: traffic is encrypted but the server certificate is not verified (use verify-full to verify it)');
+  } else {
+    const cas = cfg.sslCa ? `Node's bundled CAs plus DB_SSL_CA (${cfg.sslCa.length} certificate(s))` : "Node's default CAs";
+    log.info(`DB_SSLMODE=verify-full: the server certificate must chain to ${cas} and match ${tlsHost(cfg.host)}`);
   }
+
+  // The account's privileges are the hard write boundary: check them before
+  // DBHub starts (default warn logs once; exit 2 only under the opt-in
+  // DB_MCP_GRANT_CHECK=refuse, see grants.ts).
+  if (!(await runGrantCheck(cfg, connectHost, log, opts.fetchGrants))) return 2;
 
   const dbhub = resolveDbhub();
   const prepared = writeConfig(cfg, { connectHost, version: VERSION });
   process.on('exit', prepared.cleanup);
 
   log.info(
-    `db-mcp ${VERSION} starting DBHub ${dbhub.version} (${describeConfig(cfg)}${connectHost ? ` -> ${connectHost}` : ''}; ` +
+    `db-mcp ${VERSION} starting DBHub ${dbhub.version} (${describeConfig(cfg)}${connectHost !== cfg.host ? ` -> ${connectHost}` : ''}; ` +
       `readonly=${GUARDRAILS.readonly} max_rows=${GUARDRAILS.maxRows} query_timeout=${GUARDRAILS.queryTimeoutSeconds}s ` +
-      `connection_timeout=${GUARDRAILS.connectionTimeoutSeconds}s pool=${GUARDRAILS.poolMaxConnections})`,
+      `connection_timeout=${GUARDRAILS.connectionTimeoutSeconds}s pool=${GUARDRAILS.poolMaxConnections} grant_check=${cfg.grantCheck})`,
   );
 
   const child = launchDbhub(cfg, prepared);
+  startProxy({
+    clientIn: process.stdin,
+    clientOut: process.stdout,
+    serverIn: child.stdin!,
+    serverOut: child.stdout!,
+    log,
+  });
 
   return await new Promise<number>((resolve) => {
     let killTimer: NodeJS.Timeout | undefined;
@@ -94,7 +127,8 @@ export async function main(opts: MainOptions = {}): Promise<number> {
       log.error(`could not start DBHub: ${err.message}`);
       finish(1);
     });
-    child.on('exit', (code, signal) => {
+    // 'close' (not 'exit'): DBHub's stdout has been fully relayed by then.
+    child.on('close', (code, signal) => {
       if (signal) finish(SIGNAL_EXIT[signal] ?? 1);
       else finish(code ?? 1);
     });

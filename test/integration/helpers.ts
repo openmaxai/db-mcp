@@ -79,6 +79,41 @@ export async function startServer(env: Record<string, string>, entry = runner): 
   };
 }
 
+export interface StartupResult {
+  /** Exit code; null if the server started (or hung) and was killed. */
+  code: number | null;
+  stderr: string;
+  /** db-mcp got past the privilege check and logged `starting DBHub`. */
+  started: boolean;
+}
+
+/**
+ * Start the test runner and wait for it to exit on its own (startup refusal).
+ * If it starts DBHub instead (a regression in a refusal test) or is still
+ * running after `timeoutMs`, it is killed and the result returned, so the test
+ * fails on its assertions, quickly, and its cleanup hooks still run.
+ */
+export function startupExit(env: Record<string, string>, timeoutMs = 30_000): Promise<StartupResult> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [runner], { env: { PATH: process.env.PATH ?? '', ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
+    let err = '';
+    let started = false;
+    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
+    child.stderr!.setEncoding('utf8');
+    child.stderr!.on('data', (d: string) => {
+      err += d;
+      if (!started && err.includes('starting DBHub')) {
+        started = true;
+        child.kill('SIGTERM');
+      }
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code: started ? null : code, stderr: err, started });
+    });
+  });
+}
+
 /** The statements array of a successful execute_sql result. */
 export function statements(r: ToolResult): { rows: any[]; count: number; truncated?: boolean }[] {
   if (r.isError) throw new Error(`tool error: ${JSON.stringify(r.body)}`);
