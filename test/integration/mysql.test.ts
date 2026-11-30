@@ -2,6 +2,7 @@
  * Plan §11 integration cases against a real MySQL 8. Run with:
  *   DB_MCP_IT=1 npm run test:integration
  */
+import net from 'node:net';
 import mysql from 'mysql2/promise';
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
 import { bin, errorText, startServer, statements, type Server } from './helpers.js';
@@ -167,5 +168,73 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
 
   it('the published bin refuses a loopback DB_HOST', async () => {
     await expect(startServer(envFor(info!.ro, { DB_HOST: '127.0.0.1' }), bin)).rejects.toThrow(/loopback/);
+  });
+
+  it('P2: the row cap can not be bypassed with an executable comment (PoC: LIMIT 0 /*!, 200000 */)', async () => {
+    const poc = 'SELECT a.id, b.id AS b FROM items a CROSS JOIN items b LIMIT 0 /*!, 200000 */';
+    for (const sql of [poc, 'SELECT * FROM items LIMIT 10 /*!, 1000 */', 'SELECT /*+ MAX_EXECUTION_TIME(100000000) */ * FROM items', 'SELECT * FROM items LIMIT 0 /*M!, 1000 */']) {
+      const r = await ro.callTool('execute_sql', { sql });
+      expect(r.isError, sql).toBe(true);
+      expect(errorText(r), sql).toContain('MySQL executable comments (/*! ... */)');
+      expect(errorText(r), sql).toContain('EXECUTABLE_COMMENT_NOT_ALLOWED');
+    }
+    // The SQL text is never logged.
+    expect(ro.stderr()).not.toContain('200000');
+    // Ordinary comments still work, and the server keeps serving after a rejection.
+    const [s] = statements(await ro.callTool('execute_sql', { sql: 'SELECT /* hi */ COUNT(*) AS n FROM items' }));
+    expect(Number(s.rows[0].n)).toBe(1000);
+  });
+
+  it('P3a: DESC/DESCRIBE ANALYZE <write> passes DBHub\'s classifier but is refused by the read-only transaction', async () => {
+    const before = await itemCount();
+    for (const sql of ['DESC ANALYZE DELETE FROM items', 'DESCRIBE ANALYZE UPDATE items SET qty = 0', 'SELECT 1; DESC ANALYZE DELETE FROM items']) {
+      const r = await rw.callTool('execute_sql', { sql });
+      expect(r.isError, sql).toBe(true);
+      // Not DBHub's READONLY_VIOLATION: MySQL's read-only transaction stops it.
+      expect(errorText(r), sql).not.toContain('READONLY_VIOLATION');
+      expect(errorText(r), sql).toMatch(/READ ONLY transaction/i);
+    }
+    expect(await itemCount()).toBe(before);
+  });
+
+  describe('P1: DBHub connects to the pinned address and never re-resolves the name', () => {
+    // `.invalid` never resolves (RFC 6761): DBHub could only reach MySQL through the pinned address.
+    const name = 'db.rebind.invalid';
+
+    it('IPv4: name answered once with the MySQL address', async () => {
+      const s = await startServer(envFor(info!.ro, { DB_HOST: name, DB_MCP_IT_LOOKUP: JSON.stringify([info!.host]) }));
+      try {
+        const [st] = statements(await s.callTool('execute_sql', { sql: 'SELECT 1 AS one' }));
+        expect(Number(st.rows[0].one)).toBe(1);
+        expect(s.stderr()).toContain(`-> ${info!.host}`);
+      } finally {
+        await s.close();
+      }
+    });
+
+    it('AAAA-only: connects to the bracketed IPv6 address', async () => {
+      // Relay [::1]:<port> -> MySQL, standing in for a database that only has an IPv6 address.
+      const relay = net.createServer((c) => {
+        const u = net.connect(info!.port, info!.host);
+        c.pipe(u).pipe(c);
+        c.on('error', () => u.destroy());
+        u.on('error', () => c.destroy());
+      });
+      await new Promise<void>((r) => relay.listen(0, '::1', () => r()));
+      const port = (relay.address() as net.AddressInfo).port;
+      const s = await startServer(envFor(info!.ro, { DB_HOST: name, DB_PORT: String(port), DB_MCP_IT_LOOKUP: JSON.stringify(['::1']) }));
+      try {
+        const [st] = statements(await s.callTool('execute_sql', { sql: 'SELECT 1 AS one' }));
+        expect(Number(st.rows[0].one)).toBe(1);
+        expect(s.stderr()).toContain('-> ::1');
+      } finally {
+        await s.close();
+        relay.close();
+      }
+    });
+  });
+
+  it('the published bin refuses DB_SSLMODE=verify-full', async () => {
+    await expect(startServer(envFor(info!.ro, { DB_HOST: '1.1.1.1', DB_SSLMODE: 'verify-full' }), bin)).rejects.toThrow(/verify-full is not supported/);
   });
 });
