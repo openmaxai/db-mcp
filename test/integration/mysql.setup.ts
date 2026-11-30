@@ -3,7 +3,8 @@
  *
  * - DB_MCP_IT_HOST set: use that server (DB_MCP_IT_PORT, default 3306;
  *   DB_MCP_IT_ROOT_USER / DB_MCP_IT_ROOT_PASSWORD, default root / root).
- * - otherwise: start a throwaway container (DB_MCP_IT_IMAGE, default mysql:8.4).
+ * - otherwise: start a throwaway container (DB_MCP_IT_IMAGE, default mysql:8.4;
+ *   wait up to DB_MCP_IT_WAIT_MS, default 300000, for it to accept connections).
  *
  * Creates database `dbmcp_it` with a 1000-row table and three accounts:
  * a read-only one, a read-write one (to prove DBHub's read-only layer works on
@@ -39,11 +40,17 @@ function docker(args: string[]): string {
 async function waitForMySql(info: MySqlInfo, deadline: number): Promise<void> {
   for (;;) {
     try {
-      const c = await mysql.createConnection({ host: info.host, port: info.port, user: info.root.user, password: info.root.password });
+      const c = await mysql.createConnection({ host: info.host, port: info.port, user: info.root.user, password: info.root.password,
+      // Test-only admin login to a local throwaway server: MySQL 8.4's default caching_sha2_password
+      // needs the server key over a non-TLS socket. Never used for the accounts under test.
+      allowPublicKeyRetrieval: true });
       await c.end();
       return;
     } catch (err) {
-      if (Date.now() > deadline) throw err;
+      // Only "not up yet" errors are worth retrying; anything else (auth, config) fails fast.
+      const code = (err as { code?: string }).code ?? '';
+      const starting = ['ECONNREFUSED', 'ECONNRESET', 'PROTOCOL_CONNECTION_LOST', 'ETIMEDOUT'].includes(code);
+      if (!starting || Date.now() > deadline) throw err;
       await new Promise((r) => setTimeout(r, 1000));
     }
   }
@@ -76,10 +83,22 @@ export default async function setup(project: TestProject) {
     const mapped = docker(['port', containerName, '3306/tcp']).split('\n')[0];
     info.port = Number(mapped.slice(mapped.lastIndexOf(':') + 1));
   }
-  await waitForMySql(info, Date.now() + 150_000);
+  // First start initialises the data dir and restarts mysqld once; slow disks need longer.
+  try {
+    await waitForMySql(info, Date.now() + Number(process.env.DB_MCP_IT_WAIT_MS ?? 300_000));
+  } catch (err) {
+    // Teardown only runs after a successful setup: do not leave the container behind.
+    if (containerName) {
+      try { docker(['rm', '-f', containerName]); } catch { /* already gone */ }
+    }
+    throw err;
+  }
 
   const c = await mysql.createConnection({
-    host: info.host, port: info.port, user: info.root.user, password: info.root.password, multipleStatements: true,
+    host: info.host, port: info.port, user: info.root.user, password: info.root.password,
+      // Test-only admin login to a local throwaway server: MySQL 8.4's default caching_sha2_password
+      // needs the server key over a non-TLS socket. Never used for the accounts under test.
+      allowPublicKeyRetrieval: true, multipleStatements: true,
   });
   const db = info.database;
   await c.query(`DROP DATABASE IF EXISTS \`${db}\`; CREATE DATABASE \`${db}\``);
