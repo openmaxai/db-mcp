@@ -21,7 +21,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm test
-      - name: Integration tests (MySQL 8 via Docker)
+      - name: Integration tests (MySQL 8.4 + MariaDB 11.4 via Docker)
         env:
           DB_MCP_IT: '1'
         run: npm run test:integration
