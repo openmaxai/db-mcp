@@ -1,8 +1,9 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LookupFn } from '../../src/host-guard.js';
 import { loadConfig } from '../../src/config.js';
 import { main, resolveConnectHost } from '../../src/main.js';
-import { buildToml } from '../../src/toml.js';
+import { writeConfig } from '../../src/launcher.js';
 import { clearSecrets } from '../../src/redact.js';
 
 const PASSWORD = `p@ss:/#'"w0rd`;
@@ -55,8 +56,10 @@ describe('main (startup failures)', () => {
   it('exits 2 for loopback and metadata literals', async () => {
     for (const host of ['127.0.0.1', '169.254.169.254', 'localhost']) {
       stderr = [];
-      const code = await main({ env: { DB_HOST: host, DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: PASSWORD }, lookup: dns });
+      // disable: an IP DB_HOST under verify-full would already be a config error.
+      const code = await main({ env: { DB_HOST: host, DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: PASSWORD, DB_SSLMODE: 'disable' }, lookup: dns });
       expect(code, host).toBe(2);
+      expect(stderr.join('')).toMatch(/loopback|metadata|local \/ internal name/);
       expect(stderr.join('')).not.toContain(PASSWORD);
     }
   });
@@ -80,24 +83,35 @@ describe('DNS pinning (rebinding)', () => {
   }
   const env = { DB_HOST: 'rebind.example.com', DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: PASSWORD };
 
-  it('AAAA-only name: the TOML gets the checked IPv6 address, not the name; DNS is asked once', async () => {
+  // DBHub gets the name (for certificate verification); the pin it can resolve the name to is
+  // the checked address (launcher test "DBHub connects to the pinned address" covers the effect).
+  const pinFor = (host: string) => {
+    const p = writeConfig(loadConfig(env), { connectHost: host });
+    try {
+      return { pin: p.pin, toml: readFileSync(p.file, 'utf8') };
+    } finally {
+      p.cleanup();
+    }
+  };
+
+  it('AAAA-only name: DBHub is pinned to the checked IPv6 address; DNS is asked once', async () => {
     const lookup = rebinding([{ address: '2606:4700:4700::1111', family: 6 }]);
     const host = await resolveConnectHost('rebind.example.com', { lookup });
     expect(host).toBe('2606:4700:4700::1111');
-    const text = buildToml(loadConfig(env), { connectHost: host });
-    expect(text).toContain('host = "[2606:4700:4700::1111]"');
-    expect(text).not.toContain('rebind.example.com');
+    const { pin, toml } = pinFor(host);
+    expect(pin).toEqual({ host: 'rebind.example.com', address: '2606:4700:4700::1111' });
+    expect(toml).toContain('host = "rebind.example.com"');
     expect(lookup.calls).toBe(1);
   });
 
-  it('mixed A + AAAA: the TOML gets the checked IPv4 address', async () => {
+  it('mixed A + AAAA: DBHub is pinned to the checked IPv4 address', async () => {
     const lookup = rebinding([
       { address: '2606:4700:4700::1111', family: 6 },
       { address: '1.1.1.1', family: 4 },
     ]);
     const host = await resolveConnectHost('rebind.example.com', { lookup });
     expect(host).toBe('1.1.1.1');
-    expect(buildToml(loadConfig(env), { connectHost: host })).toContain('host = "1.1.1.1"');
+    expect(pinFor(host).pin).toEqual({ host: 'rebind.example.com', address: '1.1.1.1' });
     expect(lookup.calls).toBe(1);
   });
 
@@ -107,11 +121,11 @@ describe('DNS pinning (rebinding)', () => {
     expect(lookup.calls).toBe(0);
   });
 
-  it('verify-full is refused at startup (exit 2), before any DNS lookup', async () => {
+  it('require (TLS without certificate verification) is refused at startup (exit 2), before any DNS lookup', async () => {
     const lookup = rebinding([{ address: '1.1.1.1', family: 4 }]);
-    const code = await main({ env: { ...env, DB_SSLMODE: 'verify-full' }, lookup });
+    const code = await main({ env: { ...env, DB_SSLMODE: 'require' }, lookup });
     expect(code).toBe(2);
-    expect(stderr.join('')).toMatch(/DB_SSLMODE=verify-full is not supported in this version/);
+    expect(stderr.join('')).toMatch(/DB_SSLMODE=require \(encrypted, certificate not verified\) is not supported/);
     expect(lookup.calls).toBe(0);
   });
 });

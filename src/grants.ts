@@ -22,7 +22,9 @@
  * result "unverifiable", which is treated like a write-capable account.
  */
 
+import net from 'node:net';
 import type { Config, GrantCheckMode } from './config.js';
+import { mysqlSslOptions, tlsHost } from './tls.js';
 import { GUARDRAILS } from './toml.js';
 
 /** The only privileges a read-only account may hold, at any scope. */
@@ -238,9 +240,10 @@ export type FetchGrants = (cfg: Config, connectHost: string) => Promise<GrantInf
 const ER_UNKNOWN_SYSTEM_VARIABLE = 1193;
 
 /**
- * Connect once, the way DBHub will (pinned address, same TLS options as
- * DBHub 2.1.0's `mysqlSslOptions`, same connect timeout), and read
- * SHOW GRANTS and `@@global.mandatory_roles`.
+ * Connect once, the way DBHub will (TCP to the pinned address, the
+ * certificate verified against DB_HOST with the same CAs, as DBHub 2.1.0's
+ * `mysqlSslOptions('verify-full')` does, see tls.ts; same connect timeout),
+ * and read SHOW GRANTS and `@@global.mandatory_roles`.
  *
  * Servers without mandatory roles (MariaDB, MySQL 5.7) answer the variable
  * with "unknown system variable"; that one error means "no mandatory roles"
@@ -249,12 +252,15 @@ const ER_UNKNOWN_SYSTEM_VARIABLE = 1193;
 export const fetchGrants: FetchGrants = async (cfg, connectHost) => {
   const { default: mysql } = await import('mysql2/promise');
   const conn = await mysql.createConnection({
-    host: connectHost,
+    // The name, for the TLS server name and the certificate identity check ...
+    host: tlsHost(cfg.host),
     port: cfg.port,
+    // ... while the TCP connection goes to the address that was checked.
+    stream: () => net.connect({ host: connectHost, port: cfg.port }),
     user: cfg.user,
     password: cfg.password,
     database: cfg.database,
-    ssl: cfg.sslmode === 'require' ? { rejectUnauthorized: false } : undefined,
+    ssl: mysqlSslOptions(cfg),
     connectTimeout: GUARDRAILS.connectionTimeoutSeconds * 1000,
     multipleStatements: false,
   });

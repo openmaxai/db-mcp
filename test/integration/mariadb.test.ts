@@ -25,7 +25,8 @@ describe.skipIf(!enabled)('db-mcp against MariaDB', () => {
     DB_NAME: info!.database,
     DB_USER: info!.ro.user,
     DB_PASSWORD: info!.ro.password,
-    DB_SSLMODE: 'require',
+    // These tests are about the privilege check; TLS verification is covered against MySQL.
+    DB_SSLMODE: 'disable',
   });
   const rootConn = () => mysql.createConnection({ host: info!.host, port: info!.port, user: info!.root.user, password: info!.root.password });
   const revokePublic = async () => {

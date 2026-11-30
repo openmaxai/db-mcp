@@ -5,6 +5,7 @@ import { HostRejectedError, checkHost, pinnableAddress, systemLookup, type Looku
 import { launchDbhub, resolveDbhub, writeConfig } from './launcher.js';
 import { log } from './logger.js';
 import { startProxy } from './proxy.js';
+import { tlsHost } from './tls.js';
 import { registerSecret } from './redact.js';
 import { GUARDRAILS } from './toml.js';
 import { VERSION } from './version.js';
@@ -23,9 +24,11 @@ export interface MainOptions {
 }
 
 /**
- * The IP address DBHub must connect to. DB_HOST is resolved exactly once,
- * here; DBHub only ever sees the resulting address, never the name, so a DNS
- * answer that changes after the check (DNS rebinding) has no effect.
+ * The IP address db-mcp and DBHub connect to. DB_HOST is resolved exactly
+ * once, here. The check connection dials this address directly; DBHub gets
+ * the name (to verify the certificate against it) but its process can only
+ * resolve the name to this address (dns-pin.ts), so a DNS answer that
+ * changes after the check (DNS rebinding) has no effect.
  */
 export async function resolveConnectHost(host: string, opts: Pick<MainOptions, 'lookup' | 'allowPrivateHosts'> = {}): Promise<string> {
   if (!opts.allowPrivateHosts) return (await checkHost(host, opts.lookup)).pinned;
@@ -73,8 +76,9 @@ export async function main(opts: MainOptions = {}): Promise<number> {
 
   if (cfg.sslmode === 'disable') {
     log.warn('DB_SSLMODE=disable: the password and query results are sent over the network unencrypted');
-  } else if (cfg.sslmode === 'require') {
-    log.info('DB_SSLMODE=require: traffic is encrypted but the server certificate is not verified');
+  } else {
+    const cas = cfg.sslCa ? `Node's bundled CAs plus DB_SSL_CA (${cfg.sslCa.length} certificate(s))` : "Node's default CAs";
+    log.info(`DB_SSLMODE=verify-full: the server certificate must chain to ${cas} and match ${tlsHost(cfg.host)}`);
   }
 
   // The account's privileges are the hard write boundary: check them before

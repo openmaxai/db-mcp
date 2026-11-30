@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../../src/config.js';
-import { PASSTHROUGH_ENV, childEnv, launchDbhub, resolveDbhub, writeConfig, type PreparedConfig } from '../../src/launcher.js';
+import { CHILD_ONLY_ENV, PASSTHROUGH_ENV, childEnv, launchDbhub, resolveDbhub, writeConfig, type PreparedConfig } from '../../src/launcher.js';
 import { clearSecrets, registerSecret } from '../../src/redact.js';
 
 const PASSWORD = `p@ss:/#'"w0rd\${HOME}`;
@@ -13,7 +13,10 @@ const cfg = loadConfig({
   DB_NAME: 'shop_db',
   DB_USER: 'ro_user_x',
   DB_PASSWORD: PASSWORD,
+  // An IP DB_HOST needs disable (verify-full verifies against a name).
+  DB_SSLMODE: 'disable',
 });
+const CA_BUNDLE = readFileSync(new URL('../fixtures/test-ca-bundle.pem', import.meta.url), 'utf8');
 
 const base = mkdtempSync(path.join(os.tmpdir(), 'db-mcp-test-'));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
@@ -59,6 +62,27 @@ describe('writeConfig', () => {
     expect(text).toContain('password = "${DB_PASSWORD}"');
   });
 
+  it('records the pin (DB_HOST without the trailing dot -> checked address); a name without an address is an error', () => {
+    const named = loadConfig({ DB_HOST: 'db.example.com.', DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: 'p' });
+    const p = writeConfig(named, { connectHost: '1.1.1.1' }, base);
+    prepared.push(p);
+    expect(p.pin).toEqual({ host: 'db.example.com', address: '1.1.1.1' });
+    expect(p.caFile).toBeUndefined();
+    expect(() => writeConfig(named, {}, base)).toThrow(/checked address for DB_HOST is required/);
+    const ipOnly = writeConfig(cfg, {}, base);
+    prepared.push(ipOnly);
+    expect(ipOnly.pin).toEqual({ host: '203.0.113.10', address: '203.0.113.10' });
+  });
+
+  it.runIf(isPosix)('writes DB_SSL_CA as a 0600 ca.pem next to the TOML', () => {
+    const withCa = loadConfig({ DB_HOST: 'db.example.com', DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: 'p', DB_SSL_CA: CA_BUNDLE });
+    const p = writeConfig(withCa, { connectHost: '1.1.1.1' }, base);
+    prepared.push(p);
+    expect(p.caFile).toBe(path.join(p.dir, 'ca.pem'));
+    expect(readFileSync(p.caFile!, 'utf8')).toBe(withCa.sslCa!.join(''));
+    expect(statSync(p.caFile!).mode & 0o777).toBe(0o600);
+  });
+
   it('cleanup removes the directory and is idempotent', () => {
     const p = writeConfig(cfg, {}, base);
     p.cleanup();
@@ -96,6 +120,14 @@ describe('childEnv', () => {
     for (const k of Object.keys(childEnv(cfg, parent))) {
       expect([...PASSTHROUGH_ENV, 'DB_USER', 'DB_NAME', 'DB_PASSWORD']).toContain(k);
     }
+  });
+
+  it('adds the DNS pin; DB_SSL_CA replaces an inherited NODE_EXTRA_CA_CERTS', () => {
+    const parent = { PATH: '/usr/bin', NODE_EXTRA_CA_CERTS: '/etc/ca.pem' };
+    const pin = { host: 'db.example.com', address: '1.1.1.1' };
+    expect(childEnv(cfg, parent, { pin })).toMatchObject({ NODE_EXTRA_CA_CERTS: '/etc/ca.pem', DBMCP_PIN_HOST: 'db.example.com', DBMCP_PIN_ADDRESS: '1.1.1.1' });
+    expect(childEnv(cfg, parent, { pin, caFile: '/tmp/x/ca.pem' }).NODE_EXTRA_CA_CERTS).toBe('/tmp/x/ca.pem');
+    expect(CHILD_ONLY_ENV).toEqual(['DBMCP_PIN_HOST', 'DBMCP_PIN_ADDRESS']);
   });
 });
 
@@ -183,7 +215,7 @@ describe('launchDbhub (real DBHub, lazy source, no network)', () => {
   }, 30_000);
 });
 
-describe('DBHub connects to the pinned address, never the host name', () => {
+describe('DBHub connects to the pinned address, whatever DNS says about the host name', () => {
   // A TCP listener standing in for MySQL: it records the peer and hangs up,
   // so the tool call fails, but only after DBHub connected to *this* address.
   async function listener(host: string) {
@@ -199,14 +231,15 @@ describe('DBHub connects to the pinned address, never the host name', () => {
   it.each([
     ['IPv6 (AAAA-only name)', '::1'],
     ['IPv4', '127.0.0.1'],
-  ])('%s: the generated TOML makes DBHub dial the address', async (_label, addr) => {
+  ])('%s: DBHub dials the pinned address', async (_label, addr) => {
     const l = await listener(addr);
     try {
       // `.invalid` never resolves (RFC 6761): if DBHub used the name, it could not connect at all.
       const c = loadConfig({ DB_HOST: 'db.rebind.invalid', DB_PORT: String(l.port), DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: 'p' });
       const p = writeConfig(c, { connectHost: addr }, base);
       prepared.push(p);
-      expect(readFileSync(p.file, 'utf8')).not.toContain('rebind.invalid');
+      // DBHub gets the name (for certificate verification); dns-pin makes it resolve to the address.
+      expect(readFileSync(p.file, 'utf8')).toContain('host = "db.rebind.invalid"');
       const child = launchDbhub(c, p, { stderr: () => {}, parentEnv: { PATH: process.env.PATH } });
       try {
         const r = rpc(child);

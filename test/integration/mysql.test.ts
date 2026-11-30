@@ -10,18 +10,27 @@ import { bin, errorText, startServer, startupExit, statements, type Server } fro
 const info = inject('mysql');
 const enabled = process.env.DB_MCP_IT === '1' && info !== null;
 
+/**
+ * Environment for one account. With the test PKI installed (info.tls) this is
+ * the default DB_SSLMODE=verify-full: DB_HOST is the certificate's name, the
+ * runner answers its lookup with the MySQL address (DB_MCP_IT_LOOKUP), and
+ * DB_SSL_CA is the test CA. Without it, DB_SSLMODE=disable. DB_SSL_CA is
+ * dropped whenever the result has DB_SSLMODE=disable.
+ */
 function envFor(account: { user: string; password: string }, extra: Record<string, string> = {}) {
-  return {
+  const tls = info!.tls;
+  const env: Record<string, string> = {
     DB_TYPE: 'mysql',
-    DB_HOST: info!.host,
+    DB_HOST: tls ? tls.name : info!.host,
     DB_PORT: String(info!.port),
     DB_NAME: info!.database,
     DB_USER: account.user,
     DB_PASSWORD: account.password,
-    // The throwaway container has a self-signed certificate.
-    DB_SSLMODE: 'require',
+    ...(tls ? { DB_SSL_CA: tls.ca, DB_MCP_IT_LOOKUP: JSON.stringify([info!.host]) } : { DB_SSLMODE: 'disable' }),
     ...extra,
   };
+  if (env.DB_SSLMODE === 'disable') delete env.DB_SSL_CA;
+  return env;
 }
 
 async function item(id: number): Promise<{ qty: number } | undefined> {
@@ -188,7 +197,8 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
   });
 
   it('the published bin refuses a loopback DB_HOST', async () => {
-    await expect(startServer(envFor(info!.ro, { DB_HOST: '127.0.0.1' }), bin)).rejects.toThrow(/loopback/);
+    await expect(startServer(envFor(info!.ro, { DB_HOST: '127.0.0.1', DB_SSLMODE: 'disable' }), bin)).rejects.toThrow(/loopback/);
+    await expect(startServer(envFor(info!.ro, { DB_HOST: 'localhost' }), bin)).rejects.toThrow(/local \/ internal name/);
   });
 
   it('P2: the row cap can not be bypassed with an executable comment (PoC: LIMIT 0 /*!, 200000 */)', async () => {
@@ -417,7 +427,58 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
     });
   });
 
-  it('the published bin refuses DB_SSLMODE=verify-full', async () => {
-    await expect(startServer(envFor(info!.ro, { DB_HOST: '1.1.1.1', DB_SSLMODE: 'verify-full' }), bin)).rejects.toThrow(/verify-full is not supported/);
+  it('the published bin refuses DB_SSLMODE=require (no unverified TLS) and an IP DB_HOST under verify-full', async () => {
+    await expect(startServer(envFor(info!.ro, { DB_HOST: 'db.example.com', DB_SSLMODE: 'require' }), bin)).rejects.toThrow(/DB_SSLMODE=require .* is not supported/);
+    await expect(startServer(envFor(info!.ro, { DB_HOST: '1.1.1.1', DB_SSLMODE: 'verify-full' }), bin)).rejects.toThrow(/DB_HOST must be a host name when DB_SSLMODE=verify-full/);
+  });
+
+  describe.skipIf(!info?.tls)('TLS certificate verification (test CA, server certificate for db.dbmcp.test)', () => {
+    const tlsVersion = async (s: Server) => {
+      const [st] = statements(await s.callTool('execute_sql', { sql: "SHOW SESSION STATUS LIKE 'Ssl_version'" }));
+      return String(st.rows[0]?.Value ?? '');
+    };
+
+    it('verify-full (default) with the issuing CA and the certificate name: both connections verify and use TLS', async () => {
+      expect(ro.stderr()).toContain('DB_SSLMODE=verify-full');
+      expect(ro.stderr()).toContain(`match ${info!.tls!.name}`);
+      // The check connection verified the certificate too (it ran SHOW GRANTS).
+      expect(ro.stderr()).toContain('privilege check passed');
+      expect(await tlsVersion(ro)).toMatch(/^TLSv1\.[23]$/);
+    });
+
+    // Each case: the check connection is refused (exit 2 under refuse), and DBHub refuses it too
+    // (under the default warn the server starts, and the first tool call fails with the TLS error).
+    const refused = [
+      ['a certificate from another CA', { DB_SSL_CA: info?.tls?.wrongCa ?? '' }, /self-signed certificate in certificate chain/],
+      ["Node's bundled CAs only (no DB_SSL_CA)", { DB_SSL_CA: '' }, /self-signed certificate in certificate chain/],
+      ['a host name that is not in the certificate', { DB_HOST: 'other.dbmcp.test' }, /does not match certificate's altnames/],
+    ] as const;
+
+    it.each(refused)('%s is refused by the check connection and by DBHub', async (_label, extra, why) => {
+      const r = await startupExit(envFor(info!.ro, { ...extra, DB_MCP_GRANT_CHECK: 'refuse' }));
+      expect(r.code).toBe(2);
+      expect(r.stderr).toMatch(new RegExp(`Could not check the database account's privileges \\(HANDSHAKE_SSL_ERROR: .*${why.source}`));
+      expect(r.stderr).not.toContain('starting DBHub');
+
+      const s = await startServer(envFor(info!.ro, { ...extra }));
+      try {
+        const res = await s.callTool('execute_sql', { sql: 'SELECT 1 AS one' });
+        expect(res.isError).toBe(true);
+        expect(errorText(res)).toMatch(why);
+      } finally {
+        await s.close();
+      }
+    });
+
+    it('DB_SSLMODE=disable: connects without TLS and warns', async () => {
+      const s = await startServer(envFor(info!.ro, { DB_SSLMODE: 'disable' }));
+      try {
+        expect(await tlsVersion(s)).toBe('');
+        expect(s.stderr()).toContain('DB_SSLMODE=disable: the password and query results are sent over the network unencrypted');
+        expect(s.stderr()).toContain('privilege check passed');
+      } finally {
+        await s.close();
+      }
+    });
   });
 });

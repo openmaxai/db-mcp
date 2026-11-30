@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import net from 'node:net';
+import { rootCertificates } from 'node:tls';
 import { describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../../src/config.js';
 import { READ_ONLY_PRIVILEGES, analyzeGrants, fetchGrants, parseGrantLine, runGrantCheck } from '../../src/grants.js';
@@ -298,9 +301,35 @@ describe('fetchGrants', () => {
   it('returns the SHOW GRANTS lines and mandatory_roles, and closes the connection', async () => {
     reset([['`r_w`@`%`']]);
     expect(await fetchGrants(loadConfig(env), '1.1.1.1')).toEqual({ grants: ['GRANT SELECT ON `shop`.* TO `u`@`%`'], mandatoryRoles: '`r_w`@`%`' });
-    // Same TLS options as DBHub for DB_SSLMODE=require (the default): the check's connection is never plaintext.
-    expect(fakeConn.config).toEqual(expect.objectContaining({ host: '1.1.1.1', multipleStatements: false, ssl: { rejectUnauthorized: false } }));
+    expect(fakeConn.config).toEqual(expect.objectContaining({ multipleStatements: false }));
     expect(fakeConn.destroyed).toBe(1);
+  });
+
+  it('verify-full (default): the certificate is verified against DB_HOST, the TCP connection goes to the pinned address', async () => {
+    reset([['']]);
+    const dial = vi.spyOn(net, 'connect').mockImplementation((() => ({ fake: 'socket' })) as never);
+    try {
+      await fetchGrants(loadConfig({ ...env, DB_HOST: 'db.example.com.' }), '1.1.1.1');
+      const config = fakeConn.config as { host: string; port: number; ssl: unknown; stream: () => unknown };
+      // Same options as DBHub's mysqlSslOptions('verify-full'), Node's default CA store.
+      expect(config.ssl).toEqual({ rejectUnauthorized: true, verifyIdentity: true });
+      // mysql2 takes the TLS server name and the identity check from `host`: the name, without the trailing dot.
+      expect(config.host).toBe('db.example.com');
+      expect(config.stream()).toEqual({ fake: 'socket' });
+      expect(dial).toHaveBeenCalledWith({ host: '1.1.1.1', port: 3306 });
+    } finally {
+      dial.mockRestore();
+    }
+  });
+
+  it('DB_SSL_CA: trusted CAs are Node\'s bundled ones plus DB_SSL_CA', async () => {
+    reset([['']]);
+    const pem = readFileSync(new URL('../fixtures/test-ca-bundle.pem', import.meta.url), 'utf8');
+    const cfg = loadConfig({ ...env, DB_SSL_CA: pem });
+    await fetchGrants(cfg, '1.1.1.1');
+    const ssl = (fakeConn.config as { ssl: { ca: string[] } }).ssl;
+    expect(ssl).toEqual({ rejectUnauthorized: true, verifyIdentity: true, ca: [...rootCertificates, ...cfg.sslCa!] });
+    expect(ssl.ca).toHaveLength(rootCertificates.length + 2);
   });
 
   it('DB_SSLMODE=disable: no TLS on the check connection either', async () => {

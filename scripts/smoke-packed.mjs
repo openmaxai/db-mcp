@@ -2,8 +2,11 @@
 // Runtime smoke test for the PACKED artifact, meant to run on the minimum
 // supported Node version (package.json engines) with no dev toolchain.
 // Usage: node scripts/smoke-packed.mjs <path-to-installed-bin>
-// Spawns the stdio MCP server with dummy config (a public documentation IP, so
-// no DNS lookup). The startup privilege check cannot reach that address (it
+// First checks that the packed DNS pin (dist/dns-pin.js, preloaded into DBHub)
+// loads on this Node and makes net.connect dial the pinned address for the
+// name. Then spawns the stdio MCP server with dummy config (a public
+// documentation IP, so no DNS lookup; DB_SSLMODE=disable because verify-full
+// needs a host name). The startup privilege check cannot reach that address (it
 // gives up after the 15 s connect timeout); under the default
 // DB_MCP_GRANT_CHECK=warn the check is attempted (exercising the packed
 // mysql2 import) and the server then starts; DBHub itself connects lazily.
@@ -12,7 +15,9 @@
 // JSON-RPC responses arrive and are well-formed (initialize: jsonrpc 2.0,
 // dated protocolVersion, serverInfo name/version, tools capability;
 // tools/list: exactly execute_sql + search_objects). Uses only Node built-ins.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const bin = process.argv[2];
 if (!bin) {
@@ -25,9 +30,34 @@ const EXPECT_NAME = 'DBHub MCP Server';
 const EXPECT_TOOLS = ['execute_sql', 'search_objects'];
 
 const { DB_MCP_GRANT_CHECK: _inherited, ...inherited } = process.env;
+// DNS pin: `db.smoke.invalid` never resolves (RFC 6761); with the pin it must reach a local listener.
+const pinProbe = `
+import net from 'node:net';
+const srv = net.createServer((s) => s.destroy());
+await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+const got = await new Promise((r) => {
+  const s = net.connect(srv.address().port, 'db.smoke.invalid');
+  s.on('connect', () => { r(s.remoteAddress); s.destroy(); });
+  s.on('error', (e) => r(e.code));
+});
+srv.close();
+console.log(got);
+`;
+const pin = spawnSync(
+  process.execPath,
+  ['--import', pathToFileURL(path.join(path.dirname(path.resolve(bin)), 'dns-pin.js')).href, '--input-type=module', '-e', pinProbe],
+  { env: { PATH: process.env.PATH, DBMCP_PIN_HOST: 'db.smoke.invalid', DBMCP_PIN_ADDRESS: '127.0.0.1' }, encoding: 'utf8', timeout: 20_000 },
+);
+if (pin.status !== 0 || pin.stdout.trim() !== '127.0.0.1') {
+  console.error(`smoke FAILED: dns-pin: status=${pin.status} stdout=${JSON.stringify(pin.stdout)} stderr=${JSON.stringify(pin.stderr)}`);
+  process.exit(1);
+}
+console.log('dns-pin ok: the pinned name dials 127.0.0.1');
+
 const env = {
   ...inherited,
   DB_HOST: '203.0.113.10',
+  DB_SSLMODE: 'disable',
   DB_NAME: 'smoke',
   DB_USER: 'smoke',
   DB_PASSWORD: 'dummy',

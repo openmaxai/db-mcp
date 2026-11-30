@@ -10,6 +10,8 @@
  * they live in GUARDRAILS (toml.ts) and no env key can change them.
  */
 
+import { X509Certificate } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 
 /**
@@ -24,7 +26,13 @@ export const DB_TYPES = {
 
 export type DbType = keyof typeof DB_TYPES;
 
-export const SSL_MODES = ['disable', 'require'] as const;
+/**
+ * `verify-full` (default): TLS, certificate chain verified against Node's
+ * bundled CA store (plus DB_SSL_CA), and the certificate must match DB_HOST.
+ * `disable`: plaintext. There is no "encrypted but unverified" mode: the
+ * owner requires certificate verification (see REQUIRE_UNSUPPORTED).
+ */
+export const SSL_MODES = ['verify-full', 'disable'] as const;
 export type SslMode = (typeof SSL_MODES)[number];
 
 export const GRANT_CHECK_MODES = ['refuse', 'warn'] as const;
@@ -50,21 +58,33 @@ export interface Config {
   user: string;
   password: string;
   sslmode: SslMode;
+  /**
+   * Extra trusted CA certificates from DB_SSL_CA (normalised PEM blocks),
+   * added to Node's bundled CA store. Undefined when DB_SSL_CA is not set.
+   */
+  sslCa?: string[];
   grantCheck: GrantCheckMode;
 }
 
 /**
- * Why DB_SSLMODE=verify-full is refused. db-mcp always connects to the IP
- * address it checked (see host-guard.ts), so DBHub never resolves the name
- * again. DBHub 2.1.0 cannot be told to verify the certificate against the
- * original host name while connecting to an IP: its TOML has no TLS server
- * name option, and mysql2 derives the TLS server name from the connect host.
- * Connecting by name instead would reopen the DNS-rebinding window.
+ * DB_SSLMODE=require meant "encrypted, certificate not verified": an active
+ * attacker on the path could read the password and the results. The owner
+ * requires the certificate to be verified, so it is a configuration error
+ * rather than a silent upgrade, and nothing replaces it.
  */
-export const VERIFY_FULL_UNSUPPORTED =
-  'DB_SSLMODE=verify-full is not supported in this version: db-mcp connects to the IP address it checked ' +
-  '(to prevent DNS rebinding), and the bundled DBHub cannot then verify the certificate against the host name. ' +
-  'Use DB_SSLMODE=require (encrypted, certificate not verified).';
+export const REQUIRE_UNSUPPORTED =
+  'DB_SSLMODE=require (encrypted, certificate not verified) is not supported: db-mcp always verifies the server certificate. ' +
+  'Use DB_SSLMODE=verify-full (the default; set DB_SSL_CA to your provider\'s CA certificate if it is not a public CA, ' +
+  'e.g. AWS RDS or Alibaba Cloud RDS), or DB_SSLMODE=disable for a server without TLS.';
+/**
+ * mysql2 sends no TLS server name for an IP address, and Node then checks the
+ * certificate against "localhost", so a certificate can never be verified
+ * for an IP-address DB_HOST (on either connection, see tls.ts).
+ */
+export const VERIFY_NEEDS_HOST_NAME =
+  'DB_HOST must be a host name when DB_SSLMODE=verify-full (the default): the certificate is verified against the name, ' +
+  'and the bundled MySQL driver can not verify a certificate for an IP address. Use the host name your provider gives you ' +
+  '(the one in the server certificate).';
 
 export const SUPPORTED_ENV_KEYS = [
   'DB_TYPE',
@@ -74,13 +94,14 @@ export const SUPPORTED_ENV_KEYS = [
   'DB_USER',
   'DB_PASSWORD',
   'DB_SSLMODE',
+  'DB_SSL_CA',
   'DB_MCP_LOG_LEVEL',
   'DB_MCP_GRANT_CHECK',
 ] as const;
 
 export const DEFAULTS = {
   type: 'mysql' as DbType,
-  sslmode: 'require' as SslMode,
+  sslmode: 'verify-full' as SslMode,
 };
 
 export class ConfigError extends Error {
@@ -133,6 +154,46 @@ export function hostSyntaxProblem(host: string, secret?: string): string | undef
   if (isIP(host) === 4) return undefined;
   if (!HOSTNAME_RE.test(host)) return `DB_HOST is not a valid host name (got ${shown(host)})`;
   return undefined;
+}
+
+const PEM_CERT_RE = /-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/g;
+/** Upper bound for DB_SSL_CA (inline or file); CA bundles are a few hundred KiB at most. */
+const MAX_CA_BYTES = 1024 * 1024;
+
+/**
+ * Parse DB_SSL_CA: PEM text with one or more certificates, or the path of a
+ * PEM file. Connection forms sometimes turn the newlines of a pasted PEM
+ * into spaces or into a literal `\n`; the base64 body is therefore
+ * re-wrapped, and every certificate must parse. Returns the normalised PEM
+ * blocks, or a problem description.
+ */
+export function parseCaBundle(raw: string): { certs: string[] } | { problem: string } {
+  let text = raw;
+  if (!raw.includes('-----BEGIN')) {
+    try {
+      const buf = readFileSync(raw);
+      if (buf.length > MAX_CA_BYTES) return { problem: 'DB_SSL_CA: the file is larger than 1 MiB' };
+      text = buf.toString('utf8');
+    } catch (err) {
+      const code = (err as { code?: string }).code ?? 'ERROR';
+      return { problem: `DB_SSL_CA must be PEM text or the path of a readable PEM file (could not read the file: ${code})` };
+    }
+  } else if (raw.length > MAX_CA_BYTES) {
+    return { problem: 'DB_SSL_CA is larger than 1 MiB' };
+  }
+  const certs: string[] = [];
+  for (const m of text.matchAll(PEM_CERT_RE)) {
+    const body = m[1].replace(/\\n|\\r/g, '').replace(/\s+/g, '');
+    const pem = `-----BEGIN CERTIFICATE-----\n${body.replace(/(.{64})/g, '$1\n').replace(/\n$/, '')}\n-----END CERTIFICATE-----\n`;
+    try {
+      new X509Certificate(pem);
+    } catch {
+      return { problem: `DB_SSL_CA: certificate ${certs.length + 1} is not a valid PEM certificate` };
+    }
+    certs.push(pem);
+  }
+  if (!certs.length) return { problem: 'DB_SSL_CA contains no PEM certificate (-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----)' };
+  return { certs };
 }
 
 /** Parse and validate config. Never includes the password in any message. */
@@ -188,10 +249,24 @@ export function loadConfig(env: Env = process.env): Config {
   let sslmode: SslMode = DEFAULTS.sslmode;
   if ((SSL_MODES as readonly string[]).includes(sslRaw)) {
     sslmode = sslRaw as SslMode;
-  } else if (sslRaw === 'verify-full') {
-    problems.push(VERIFY_FULL_UNSUPPORTED);
+  } else if (sslRaw === 'require') {
+    problems.push(REQUIRE_UNSUPPORTED);
   } else {
     problems.push(`DB_SSLMODE must be one of ${SSL_MODES.join(' | ')} (got ${shown(sslRaw)})`);
+  }
+
+  if (sslmode === 'verify-full' && host && isIP(host.replace(/\.$/, ''))) problems.push(VERIFY_NEEDS_HOST_NAME);
+
+  let sslCa: string[] | undefined;
+  const caRaw = str(env, 'DB_SSL_CA');
+  if (caRaw !== undefined) {
+    if (sslmode === 'disable') {
+      problems.push('DB_SSL_CA is set but DB_SSLMODE=disable: remove DB_SSL_CA, or use DB_SSLMODE=verify-full');
+    } else {
+      const r = parseCaBundle(caRaw);
+      if ('problem' in r) problems.push(r.problem);
+      else sslCa = r.certs;
+    }
   }
 
   const grantRaw = (str(env, 'DB_MCP_GRANT_CHECK') ?? DEFAULT_GRANT_CHECK).toLowerCase();
@@ -201,7 +276,7 @@ export function loadConfig(env: Env = process.env): Config {
 
   if (problems.length) throw new ConfigError(problems);
 
-  return { type, host: host!, port, database: database!, user: user!, password: password!, sslmode, grantCheck };
+  return { type, host: host!, port, database: database!, user: user!, password: password!, sslmode, ...(sslCa ? { sslCa } : {}), grantCheck };
 }
 
 export function supportedTypes(): string[] {
@@ -212,5 +287,6 @@ export function supportedTypes(): string[] {
 
 /** A redacted view of the config that is safe to log (no user, database or password). */
 export function describeConfig(c: Config): string {
-  return `type=${c.type} host=${c.host} port=${c.port} sslmode=${c.sslmode}`;
+  const ca = c.sslCa ? ` ssl_ca=custom(${c.sslCa.length})` : '';
+  return `type=${c.type} host=${c.host} port=${c.port} sslmode=${c.sslmode}${ca}`;
 }
