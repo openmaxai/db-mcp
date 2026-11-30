@@ -3,7 +3,10 @@
 // supported Node version (package.json engines) with no dev toolchain.
 // Usage: node scripts/smoke-packed.mjs <path-to-installed-bin>
 // Spawns the stdio MCP server with dummy config (a public documentation IP, so
-// no DNS lookup; DBHub connects lazily, so no network is touched at startup),
+// no DNS lookup). The startup privilege check cannot reach that address (it
+// gives up after the 15 s connect timeout), so the smoke runs with
+// DB_MCP_GRANT_CHECK=warn: the check is attempted (exercising the packed
+// mysql2 import) and the server then starts; DBHub itself connects lazily.
 // sends `initialize` + `tools/list` over stdin, and asserts both
 // JSON-RPC responses arrive and are well-formed (initialize: jsonrpc 2.0,
 // dated protocolVersion, serverInfo name/version, tools capability;
@@ -26,6 +29,7 @@ const env = {
   DB_NAME: 'smoke',
   DB_USER: 'smoke',
   DB_PASSWORD: 'dummy',
+  DB_MCP_GRANT_CHECK: 'warn',
 };
 
 const child = spawn(process.execPath, [bin], { env, stdio: ['pipe', 'pipe', 'inherit'] });
@@ -40,7 +44,7 @@ const fail = (msg) => {
   child.kill('SIGKILL');
   process.exit(1);
 };
-const timer = setTimeout(() => fail('timed out waiting for MCP responses'), 20_000);
+const timer = setTimeout(() => fail('timed out waiting for MCP responses'), 60_000);
 
 child.stdin.on('error', () => {}); // EPIPE if the server dies; reported via 'exit'
 const send = (msg) => child.stdin.write(`${JSON.stringify(msg)}\n`);

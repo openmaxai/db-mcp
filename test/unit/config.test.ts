@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ConfigError, DB_TYPES, SUPPORTED_ENV_KEYS, VERIFY_FULL_UNSUPPORTED, describeConfig, hostSyntaxProblem, loadConfig } from '../../src/config.js';
+import { ConfigError, DB_TYPES, DEFAULT_GRANT_CHECK, SUPPORTED_ENV_KEYS, VERIFY_FULL_UNSUPPORTED, describeConfig, hostSyntaxProblem, loadConfig } from '../../src/config.js';
 
 const PASSWORD = `p@ss:/#'"w0rd\${HOME}`;
 const base = {
@@ -51,7 +51,16 @@ describe('loadConfig', () => {
       user: 'readonly_user',
       password: PASSWORD,
       sslmode: 'require',
+      grantCheck: 'refuse',
     });
+  });
+
+  it('DB_MCP_GRANT_CHECK: refuse (default) or warn, anything else is a config error', () => {
+    expect(DEFAULT_GRANT_CHECK).toBe('refuse');
+    expect(loadConfig({ ...base, DB_MCP_GRANT_CHECK: 'WARN' }).grantCheck).toBe('warn');
+    expect(loadConfig({ ...base, DB_MCP_GRANT_CHECK: ' refuse ' }).grantCheck).toBe('refuse');
+    expect(loadConfig({ ...base, DB_MCP_GRANT_CHECK: '' }).grantCheck).toBe('refuse');
+    expect(problems({ ...base, DB_MCP_GRANT_CHECK: 'off' })).toEqual(['DB_MCP_GRANT_CHECK must be one of refuse | warn (got "off")']);
   });
 
   it('an empty DB_PORT (form left blank) uses the default port', () => {
@@ -114,7 +123,7 @@ describe('loadConfig', () => {
 
   it('ignores env vars that look like guardrail overrides', () => {
     const c = loadConfig({ ...base, MAX_ROWS: '100000', READONLY: 'false', DB_MAX_ROWS: '1', DB_QUERY_TIMEOUT: '999' });
-    expect(Object.keys(c).sort()).toEqual(['database', 'host', 'password', 'port', 'sslmode', 'type', 'user']);
+    expect(Object.keys(c).sort()).toEqual(['database', 'grantCheck', 'host', 'password', 'port', 'sslmode', 'type', 'user']);
   });
 });
 

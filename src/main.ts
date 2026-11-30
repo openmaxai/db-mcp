@@ -1,5 +1,6 @@
 import { isIP } from 'node:net';
 import { ConfigError, describeConfig, loadConfig } from './config.js';
+import { runGrantCheck, type FetchGrants } from './grants.js';
 import { HostRejectedError, checkHost, pinnableAddress, systemLookup, type LookupFn } from './host-guard.js';
 import { launchDbhub, resolveDbhub, writeConfig } from './launcher.js';
 import { log } from './logger.js';
@@ -17,6 +18,8 @@ export interface MainOptions {
    * the bin never sets it and no env var can.
    */
   allowPrivateHosts?: boolean;
+  /** Replaces the SHOW GRANTS round trip. ONLY for unit tests; the bin never sets it. */
+  fetchGrants?: FetchGrants;
 }
 
 /**
@@ -74,6 +77,10 @@ export async function main(opts: MainOptions = {}): Promise<number> {
     log.info('DB_SSLMODE=require: traffic is encrypted but the server certificate is not verified');
   }
 
+  // The account's privileges are the hard write boundary: check them before
+  // DBHub starts (exit 2 under DB_MCP_GRANT_CHECK=refuse, see grants.ts).
+  if (!(await runGrantCheck(cfg, connectHost, log, opts.fetchGrants))) return 2;
+
   const dbhub = resolveDbhub();
   const prepared = writeConfig(cfg, { connectHost, version: VERSION });
   process.on('exit', prepared.cleanup);
@@ -81,7 +88,7 @@ export async function main(opts: MainOptions = {}): Promise<number> {
   log.info(
     `db-mcp ${VERSION} starting DBHub ${dbhub.version} (${describeConfig(cfg)}${connectHost !== cfg.host ? ` -> ${connectHost}` : ''}; ` +
       `readonly=${GUARDRAILS.readonly} max_rows=${GUARDRAILS.maxRows} query_timeout=${GUARDRAILS.queryTimeoutSeconds}s ` +
-      `connection_timeout=${GUARDRAILS.connectionTimeoutSeconds}s pool=${GUARDRAILS.poolMaxConnections})`,
+      `connection_timeout=${GUARDRAILS.connectionTimeoutSeconds}s pool=${GUARDRAILS.poolMaxConnections} grant_check=${cfg.grantCheck})`,
   );
 
   const child = launchDbhub(cfg, prepared);

@@ -115,3 +115,41 @@ describe('DNS pinning (rebinding)', () => {
     expect(lookup.calls).toBe(0);
   });
 });
+
+describe('privilege check at startup', () => {
+  const publicDns: LookupFn = async () => [{ address: '1.1.1.1', family: 4 }];
+  const env = { DB_HOST: 'db.example.com', DB_NAME: 'shop', DB_USER: 'u', DB_PASSWORD: PASSWORD };
+
+  it('refuse (default): a write-capable account exits 2 before DBHub starts; the password is never printed', async () => {
+    let seenHost = '';
+    const code = await main({
+      env,
+      lookup: publicDns,
+      fetchGrants: async (_cfg, host) => {
+        seenHost = host;
+        return ['GRANT USAGE ON *.* TO `u`@`%`', 'GRANT ALL PRIVILEGES ON `shop`.* TO `u`@`%`'];
+      },
+    });
+    expect(code).toBe(2);
+    expect(seenHost).toBe('1.1.1.1');
+    const log = stderr.join('');
+    expect(log).toContain('ALL PRIVILEGES ON `shop`.*');
+    expect(log).toContain('refuses to start');
+    expect(log).not.toContain('starting DBHub');
+    expect(log).not.toContain(PASSWORD);
+  });
+
+  it('refuse: a connection error during the check exits 2; a password echoed in the driver error is redacted', async () => {
+    const code = await main({
+      env,
+      lookup: publicDns,
+      fetchGrants: async () => {
+        throw Object.assign(new Error(`boom ${PASSWORD}`), { code: 'ECONNREFUSED' });
+      },
+    });
+    expect(code).toBe(2);
+    const log = stderr.join('');
+    expect(log).toMatch(/Could not check the database account's privileges \(ECONNREFUSED/);
+    expect(log).not.toContain(PASSWORD);
+  });
+});

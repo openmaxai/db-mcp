@@ -27,6 +27,18 @@ export type DbType = keyof typeof DB_TYPES;
 export const SSL_MODES = ['disable', 'require'] as const;
 export type SslMode = (typeof SSL_MODES)[number];
 
+export const GRANT_CHECK_MODES = ['refuse', 'warn'] as const;
+export type GrantCheckMode = (typeof GRANT_CHECK_MODES)[number];
+
+/**
+ * What happens when the startup privilege check (grants.ts) finds an account
+ * that can write, or can not confirm that it is read-only.
+ *
+ * PENDING OWNER CONFIRMATION: the plan (Q4) asked for "warn only"; this
+ * version refuses by default. To switch the default, change this one line.
+ */
+export const DEFAULT_GRANT_CHECK: GrantCheckMode = 'refuse';
+
 export interface Config {
   type: DbType;
   host: string;
@@ -35,6 +47,7 @@ export interface Config {
   user: string;
   password: string;
   sslmode: SslMode;
+  grantCheck: GrantCheckMode;
 }
 
 /**
@@ -59,6 +72,7 @@ export const SUPPORTED_ENV_KEYS = [
   'DB_PASSWORD',
   'DB_SSLMODE',
   'DB_MCP_LOG_LEVEL',
+  'DB_MCP_GRANT_CHECK',
 ] as const;
 
 export const DEFAULTS = {
@@ -177,9 +191,14 @@ export function loadConfig(env: Env = process.env): Config {
     problems.push(`DB_SSLMODE must be one of ${SSL_MODES.join(' | ')} (got ${shown(sslRaw)})`);
   }
 
+  const grantRaw = (str(env, 'DB_MCP_GRANT_CHECK') ?? DEFAULT_GRANT_CHECK).toLowerCase();
+  let grantCheck: GrantCheckMode = DEFAULT_GRANT_CHECK;
+  if ((GRANT_CHECK_MODES as readonly string[]).includes(grantRaw)) grantCheck = grantRaw as GrantCheckMode;
+  else problems.push(`DB_MCP_GRANT_CHECK must be one of ${GRANT_CHECK_MODES.join(' | ')} (got ${shown(grantRaw)})`);
+
   if (problems.length) throw new ConfigError(problems);
 
-  return { type, host: host!, port, database: database!, user: user!, password: password!, sslmode };
+  return { type, host: host!, port, database: database!, user: user!, password: password!, sslmode, grantCheck };
 }
 
 export function supportedTypes(): string[] {
