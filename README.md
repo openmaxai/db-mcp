@@ -5,7 +5,8 @@ A read-only stdio [MCP](https://modelcontextprotocol.io) server that lets an AI 
 | Guardrail | Value |
 |---|---|
 | Read-only | `execute_sql` runs only statements DBHub classifies as read-only, inside a read-only transaction |
-| Row limit | 500 rows per `SELECT`; capped results carry `"truncated": true` |
+| Row limit | 500 rows per `SELECT` / `WITH` statement (DBHub rewrites the `LIMIT`); capped results carry `"truncated": true`. `SHOW` / `DESCRIBE` / `EXPLAIN` output is not capped. It is a guardrail against oversized results, not a hard guarantee (see [SECURITY.md](SECURITY.md)) |
+| Executable comments | SQL containing MySQL executable comments (`/*! ... */`, `/*M! ... */`) or optimizer hints (`/*+ ... */`) is rejected before it reaches DBHub, because MySQL runs them but DBHub's row limit ignores them. This also applies inside string literals |
 | Query timeout | 30 seconds (server-side `max_execution_time` plus a client-side cancel) |
 | Connection timeout | 15 seconds |
 | Connection pool | at most 2 connections |
@@ -56,7 +57,7 @@ After adding the connection, ask the agent to list the tables once (`search_obje
 | `DB_NAME` | yes | | The database (schema) to query. |
 | `DB_USER` | yes | | A read-only account. |
 | `DB_PASSWORD` | yes | | The only secret. Any characters are allowed; it is not trimmed. |
-| `DB_SSLMODE` | no | `require` | `require`: encrypted, certificate not verified. `verify-full`: encrypted, certificate and host name verified against the system CAs (add a private CA with `NODE_EXTRA_CA_CERTS`). `disable`: plaintext, logs a warning. |
+| `DB_SSLMODE` | no | `require` | `require`: encrypted, certificate not verified. `disable`: plaintext, logs a warning. `verify-full` is not available in this version (see [Host check](#host-check)). |
 | `DB_MCP_LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, or `error` (stderr). |
 
 The configuration is checked at startup. If something is missing or invalid, the server exits with code 2 and lists every problem it found. The password is never printed, even when it was pasted into the wrong variable.
@@ -65,7 +66,10 @@ The configuration is checked at startup. If something is missing or invalid, the
 
 `DB_HOST` and every address it resolves to must be public. These are refused: loopback (`127.0.0.0/8`, `::1`, `localhost`), private networks (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`), link-local (`169.254/16`, `fe80::/10`), carrier-grade NAT (`100.64/10`), cloud metadata endpoints (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`, `metadata.google.internal`, ...), multicast and reserved ranges, IPv4 addresses embedded in IPv6, and `.local` / `.internal` names. A host name that cannot be resolved is also refused.
 
-With `DB_SSLMODE` `require` or `disable`, the server connects to the IPv4 address it checked, so the address cannot change between the check and the connection. With `verify-full` it connects by host name, because the certificate is checked against the name.
+The host name is resolved once, at startup. The server then connects only to an address it checked (the first IPv4 address, otherwise the first IPv6 address); DBHub is never given the name, so a DNS answer that changes after the check (DNS rebinding) cannot redirect the connection. Two consequences:
+
+- `DB_SSLMODE=verify-full` is refused in this version. The bundled DBHub cannot verify the certificate against the host name while connecting to an IP address, and connecting by name would reopen the rebinding window.
+- If your database's DNS record changes (for example after a managed-database failover), restart the agent session so the server resolves the name again.
 
 Private databases, SSH tunnels and VPNs are out of scope for this version. If you need one, run DBHub yourself inside your network and connect to it as a remote MCP server.
 
@@ -81,7 +85,6 @@ ALTER USER 'ai_readonly'@'%' WITH MAX_USER_CONNECTIONS 5;
 ```
 
 - Do **not** grant `FILE`, `SUPER`, `PROCESS`, `EXECUTE`, `CREATE ROUTINE` or any privilege on `mysql.*` or `*.*`. Read-only transactions do not stop functions such as `LOAD_FILE()`; only the missing privilege does.
-- Instead of `'%'`, you can restrict the account to the egress addresses below: `'ai_readonly'@'203.0.113.7'`.
 - To expose only some columns (for example to keep phone numbers and addresses out), create views with just those columns and grant `SELECT` on the views only, not on the tables:
 
   ```sql
@@ -91,12 +94,7 @@ ALTER USER 'ai_readonly'@'%' WITH MAX_USER_CONNECTIONS 5;
 
 ## Network access (egress)
 
-The connection to your database is opened **from the machine where the agent runs**, not from an OpenMax server.
-
-- Agents hosted by OpenMax connect from the platform's egress IP addresses. Allow only those addresses on your database port. Ask OpenMax support for the current list.
-- Agents running on your own machines connect from that machine's public address.
-
-Your database must be reachable from that address over the public internet. Keep `DB_SSLMODE` at `require` or `verify-full`.
+The connection to your database is opened **from the machine where the agent runs**, not from an OpenMax server. Your database must be reachable from that machine over the public internet. Keep `DB_SSLMODE` at `require` (the default) so the traffic is encrypted.
 
 ## Data and credential caveats
 
@@ -110,7 +108,7 @@ Your database must be reachable from that address over the public internet. Keep
 | Tool | Description |
 |---|---|
 | `search_objects` | Lists schemas, tables, views, columns, indexes and routines, with a LIKE pattern. Use it first to learn the schema. |
-| `execute_sql` | Runs read-only SQL: `SELECT`, `WITH`, `SHOW`, `DESCRIBE` / `DESC`, `EXPLAIN`. Several statements separated by `;` are allowed if every one is read-only. Writes, DDL, `SET`, `CALL`, `LOAD_FILE()`, `INTO OUTFILE` and so on are rejected with `READONLY_VIOLATION`. |
+| `execute_sql` | Runs read-only SQL: `SELECT`, `WITH`, `SHOW`, `DESCRIBE` / `DESC`, `EXPLAIN`. Several statements separated by `;` are allowed if every one is read-only. Writes, DDL, `SET`, `CALL`, `LOAD_FILE()`, `INTO OUTFILE` and so on are rejected, usually by DBHub's check with `READONLY_VIOLATION`; a few forms that pass that check (such as `DESC ANALYZE DELETE ...`) are stopped by the read-only transaction instead and come back as an execution error. SQL with executable comments or optimizer hints is rejected with `EXECUTABLE_COMMENT_NOT_ALLOWED`. |
 
 Results and errors are DBHub's JSON format. Connection problems (wrong password, unreachable host, missing allow-list entry) come back as tool errors such as `SOURCE_UNREACHABLE`, not as a server crash.
 
@@ -121,7 +119,8 @@ On start, db-mcp:
 1. checks the Node.js version, validates the environment and checks the host;
 2. writes a DBHub config file (`dbhub.toml`, mode 0600) into a new private temporary directory (mode 0700). The file holds the guardrails, the host, the port and the SSL mode. The user name, database name and password are not written to disk: the file references `${DB_USER}`, `${DB_NAME}` and `${DB_PASSWORD}`, which DBHub reads from its environment;
 3. starts the pinned DBHub with `--transport stdio --config <file>`, inside that directory, with a minimal environment (no `DSN`, `DB_*`, `TRANSPORT`, `NODE_OPTIONS`, API keys or other variables from the agent's environment);
-4. passes stdin/stdout straight through, redacts DBHub's stderr, and deletes the directory when DBHub exits or on `SIGINT` / `SIGTERM` / `SIGHUP`.
+4. relays the MCP messages between the client and DBHub through a small JSON-RPC proxy: everything passes through unchanged, except `tools/call` requests containing MySQL executable comments or optimizer hints, which are answered with a tool error and never reach DBHub. The SQL text is not logged;
+5. redacts DBHub's stderr, and deletes the directory when DBHub exits (DBHub exits when the client closes stdin) or on `SIGINT` / `SIGTERM` / `SIGHUP`.
 
 ## Development
 
@@ -144,10 +143,11 @@ Releases are serialized (`concurrency` with `queue: max`): if a run's `publish` 
 
 ## 中文说明（摘要）
 
-- 用途：让 AI Agent 用自然语言**只读**查询 MySQL。底层是锁定版本的 DBHub，护栏写死：只读、每次最多 500 行、查询 30 秒超时、连接 15 秒超时、最多 2 个连接。
-- 环境变量：`DB_TYPE`（默认 `mysql`，本版只支持 MySQL）、`DB_HOST`、`DB_PORT`（默认 3306）、`DB_NAME`、`DB_USER`、`DB_PASSWORD`、`DB_SSLMODE`（默认 `require`，可选 `verify-full` / `disable`）。
+- 用途：让 AI Agent 用自然语言**只读**查询 MySQL。底层是锁定版本的 DBHub，护栏写死：只读、每条 `SELECT` 最多 500 行（尽力而为的护栏，不是硬保证；`SHOW` / `DESCRIBE` / `EXPLAIN` 不限行）、查询 30 秒超时、连接 15 秒超时、最多 2 个连接。含 MySQL 可执行注释（`/*! */`、`/*M! */`）或优化器提示（`/*+ */`）的 SQL 一律拒绝（字符串里出现也拒绝）。
+- 环境变量：`DB_TYPE`（默认 `mysql`，本版只支持 MySQL）、`DB_HOST`、`DB_PORT`（默认 3306）、`DB_NAME`、`DB_USER`、`DB_PASSWORD`、`DB_SSLMODE`（默认 `require`，可选 `disable`；本版不支持 `verify-full`）。
+- 启动时只解析一次 `DB_HOST`，之后只连接校验过的 IP（优先 IPv4，否则 IPv6），防止 DNS rebinding；数据库 DNS 变更（如主备切换）后需重启 Agent 会话。
 - **必须使用只读账号**，建号 SQL 见上文「Create a read-only account」：只授 `SELECT, SHOW VIEW`，不要给 `FILE` / `SUPER` 等权限；敏感列可用视图隔离。
-- 数据库需公网可达；连接从 **Agent 所在机器**发起，平台托管的 Agent 走平台出口 IP，请只对这些 IP 开放端口。内网、回环、云元数据地址会被拒绝。
+- 连接从 **Agent 所在机器**发起，数据库需能从公网访问；请保持 SSL 开启（`DB_SSLMODE=require`）。内网、回环、云元数据地址会被拒绝。
 - 查询结果会进入模型上下文（发往模型服务商，可能留在对话记录里），注意个人信息。
 - 密码以明文保存在 Agent 机器的 MCP 配置里；不要在聊天里发送数据库密码。
 
