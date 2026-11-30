@@ -6,11 +6,14 @@
  * tokenizer mismatch lets a batch COMMIT the read-only transaction and switch
  * the session back to READ WRITE (R2-P1). So before DBHub starts, db-mcp
  * connects once with the same address, TLS mode and credentials, runs
- * `SHOW GRANTS FOR CURRENT_USER()` and accepts only read privileges.
+ * `SHOW GRANTS FOR CURRENT_USER()`, reads `@@global.mandatory_roles` and
+ * accepts only read privileges.
  *
  * The parser is deliberately conservative: anything it does not fully
- * understand (role grants, unknown statement shapes) makes the result
- * "unverifiable", which is treated like a write-capable account.
+ * understand (unknown statement shapes) or cannot bound (role grants and
+ * server-wide mandatory roles, whose privileges the session can switch on with
+ * `SET ROLE` whatever SHOW GRANTS lists for the current session) makes the
+ * result "unverifiable", which is treated like a write-capable account.
  */
 
 import type { Config, GrantCheckMode } from './config.js';
@@ -130,7 +133,7 @@ export function parseGrantLine(line: string): LineResult {
   const toIdx = t.findIndex((x, k) => k > 0 && isWord(x, 'TO'));
   if (toIdx === -1 || toIdx === t.length - 1) return { kind: 'unparseable', reason: 'no grantee' };
   const onIdx = t.findIndex((x, k) => k > 0 && k < toIdx && isWord(x, 'ON'));
-  // `GRANT role1, role2 TO user`: privileges of roles are not shown here.
+  // `GRANT role1, role2 TO user`: the session can activate these with SET ROLE.
   if (onIdx === -1) return { kind: 'role', roles: renderScope(t.slice(1, toIdx)) };
 
   const privileges: string[] = [];
@@ -176,8 +179,11 @@ export function parseGrantLine(line: string): LineResult {
   return { kind: 'grant', privileges, scope: renderScope(t.slice(onIdx + 1, toIdx)), grantOption };
 }
 
-/** Classify the full SHOW GRANTS output. */
-export function analyzeGrants(lines: string[]): GrantAnalysis {
+/**
+ * Classify the full SHOW GRANTS output. `mandatoryRoles` is the server's
+ * `@@global.mandatory_roles` (null or empty: none).
+ */
+export function analyzeGrants(lines: string[], mandatoryRoles: string | null = null): GrantAnalysis {
   const offending: string[] = [];
   const unverifiable: string[] = [];
   const add = (list: string[], s: string) => {
@@ -191,22 +197,43 @@ export function analyzeGrants(lines: string[]): GrantAnalysis {
       for (const p of r.privileges) if (!READ_ONLY_PRIVILEGES.has(p)) add(offending, `${p} ON ${r.scope}`);
       if (r.grantOption) add(offending, `GRANT OPTION ON ${r.scope}`);
     } else if (r.kind === 'role') {
-      add(unverifiable, `role grant (${r.roles}): the privileges of roles are not listed by SHOW GRANTS`);
+      add(unverifiable, `role grant (${r.roles}): the session can activate the role's privileges with SET ROLE, so SHOW GRANTS does not bound them`);
     } else if (r.kind === 'unparseable') {
       add(unverifiable, `SHOW GRANTS line ${n + 1} could not be parsed (${r.reason})`);
     }
   });
+  const mandatory = mandatoryRoles?.trim();
+  if (mandatory) {
+    // Granted to every account without a GRANT line; with
+    // activate_all_roles_on_login=OFF their privileges are not in SHOW GRANTS
+    // either, yet SET ROLE ALL turns them on.
+    add(unverifiable, `the server sets mandatory_roles (${mandatory}): every account holds these roles and can activate their privileges with SET ROLE`);
+  }
   if (!grants && !unverifiable.length) unverifiable.push('SHOW GRANTS returned no GRANT lines');
   const status = offending.length ? 'write-capable' : unverifiable.length ? 'unverifiable' : 'read-only';
   return { status, offending, unverifiable };
 }
 
-export type FetchGrants = (cfg: Config, connectHost: string) => Promise<string[]>;
+export interface GrantInfo {
+  /** SHOW GRANTS FOR CURRENT_USER(), one line per row. */
+  grants: string[];
+  /** `@@global.mandatory_roles`; null if the server has no such variable (MariaDB, MySQL before 8.0). */
+  mandatoryRoles: string | null;
+}
+
+export type FetchGrants = (cfg: Config, connectHost: string) => Promise<GrantInfo>;
+
+/** MySQL error 1193: the server does not know the system variable. */
+const ER_UNKNOWN_SYSTEM_VARIABLE = 1193;
 
 /**
  * Connect once, the way DBHub will (pinned address, same TLS options as
  * DBHub 2.1.0's `mysqlSslOptions`, same connect timeout), and read
- * SHOW GRANTS FOR CURRENT_USER().
+ * SHOW GRANTS FOR CURRENT_USER() and `@@global.mandatory_roles`.
+ *
+ * Servers without mandatory roles (MariaDB, MySQL 5.7) answer the variable
+ * with "unknown system variable"; that one error means "no mandatory roles"
+ * and is not treated as a failed check. Any other error fails the check.
  */
 export const fetchGrants: FetchGrants = async (cfg, connectHost) => {
   const { default: mysql } = await import('mysql2/promise');
@@ -221,8 +248,19 @@ export const fetchGrants: FetchGrants = async (cfg, connectHost) => {
     multipleStatements: false,
   });
   try {
-    const [rows] = await conn.query({ sql: 'SHOW GRANTS FOR CURRENT_USER()', rowsAsArray: true, timeout: GUARDRAILS.connectionTimeoutSeconds * 1000 });
-    return (rows as unknown[][]).map((r) => String(r[0]));
+    const timeout = GUARDRAILS.connectionTimeoutSeconds * 1000;
+    const [rows] = await conn.query({ sql: 'SHOW GRANTS FOR CURRENT_USER()', rowsAsArray: true, timeout });
+    const grants = (rows as unknown[][]).map((r) => String(r[0]));
+    let mandatoryRoles: string | null;
+    try {
+      const [mr] = await conn.query({ sql: 'SELECT @@global.mandatory_roles', rowsAsArray: true, timeout });
+      const v = (mr as unknown[][])[0]?.[0];
+      mandatoryRoles = v == null ? null : String(v);
+    } catch (err) {
+      if ((err as { errno?: number }).errno !== ER_UNKNOWN_SYSTEM_VARIABLE) throw err;
+      mandatoryRoles = null;
+    }
+    return { grants, mandatoryRoles };
   } finally {
     conn.destroy();
   }
@@ -253,9 +291,9 @@ export async function runGrantCheck(
     : 'Starting anyway because DB_MCP_GRANT_CHECK=warn: only DBHub\'s classifier and read-only transaction stand between the agent and a write, and they can be bypassed.';
   const report = (m: string) => (refuse ? log.error(m) : log.warn(m));
 
-  let lines: string[];
+  let info: GrantInfo;
   try {
-    lines = await fetch(cfg, connectHost);
+    info = await fetch(cfg, connectHost);
   } catch (err) {
     const e = err as { code?: string; message?: string };
     const why = [e.code, e.message].filter(Boolean).join(': ') || String(err);
@@ -263,7 +301,7 @@ export async function runGrantCheck(
     return !refuse;
   }
 
-  const a = analyzeGrants(lines);
+  const a = analyzeGrants(info.grants, info.mandatoryRoles);
   if (a.status === 'read-only') {
     log.info('privilege check passed: the account holds only read privileges (SELECT, SHOW VIEW, SHOW DATABASES, USAGE)');
     return true;

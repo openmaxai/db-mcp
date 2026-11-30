@@ -295,6 +295,41 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
       expect(r.code).toBe(2);
       expect(r.stderr).toMatch(/could not be fully verified: role grant \(`dbmcp_reader`@`%`\)/);
     });
+
+    it('refuse: server-wide mandatory_roles can not be verified, so even the read-only account is refused', async () => {
+      const db = info!.database;
+      const root = await mysql.createConnection({ host: info!.host, port: info!.port, user: info!.root.user, password: info!.root.password });
+      try {
+        await root.query("DROP ROLE IF EXISTS 'dbmcp_writer'");
+        await root.query("CREATE ROLE 'dbmcp_writer'");
+        await root.query(`GRANT INSERT, DELETE ON \`${db}\`.* TO 'dbmcp_writer'`);
+        await root.query("SET GLOBAL mandatory_roles = 'dbmcp_writer'");
+
+        // The gap: with activate_all_roles_on_login=OFF (default) SHOW GRANTS shows
+        // only the account's own SELECT, yet SET ROLE ALL makes INSERT work.
+        const ro = await mysql.createConnection({ host: info!.host, port: info!.port, user: info!.ro.user, password: info!.ro.password, ssl: { rejectUnauthorized: false } });
+        try {
+          const [g] = await ro.query({ sql: 'SHOW GRANTS FOR CURRENT_USER()', rowsAsArray: true });
+          expect((g as string[][]).flat().join('\n')).not.toMatch(/INSERT|dbmcp_writer/);
+          await ro.query('SET ROLE ALL');
+          await ro.query('START TRANSACTION');
+          await ro.query(`INSERT INTO \`${db}\`.items (id, name, qty) VALUES (5001, 'mandatory', 1)`);
+          await ro.query('ROLLBACK');
+        } finally {
+          await ro.end();
+        }
+
+        const r = await startupExit(envFor(info!.ro));
+        expect(r.code).toBe(2);
+        expect(r.stderr).toMatch(/could not be fully verified: the server sets mandatory_roles \(dbmcp_writer\)/);
+        expect(r.stderr).not.toContain('starting DBHub');
+      } finally {
+        await root.query("SET GLOBAL mandatory_roles = ''");
+        await root.query("DROP ROLE IF EXISTS 'dbmcp_writer'");
+        await root.end();
+      }
+      expect(await itemCount()).toBe(1000);
+    });
   });
 
   it('P3a: DESC/DESCRIBE ANALYZE <write> passes DBHub\'s classifier but is refused by the read-only transaction', async () => {

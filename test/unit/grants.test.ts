@@ -1,6 +1,27 @@
 import { describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../../src/config.js';
-import { READ_ONLY_PRIVILEGES, analyzeGrants, parseGrantLine, runGrantCheck } from '../../src/grants.js';
+import { READ_ONLY_PRIVILEGES, analyzeGrants, fetchGrants, parseGrantLine, runGrantCheck } from '../../src/grants.js';
+
+// fetchGrants imports mysql2/promise lazily; the fake connection answers by SQL text.
+const fakeConn = vi.hoisted(() => ({ answers: new Map<string, unknown[][] | Error>(), destroyed: 0, config: undefined as unknown }));
+vi.mock('mysql2/promise', () => ({
+  default: {
+    createConnection: async (config: unknown) => {
+      fakeConn.config = config;
+      return {
+        query: async (q: { sql: string }) => {
+          const a = fakeConn.answers.get(q.sql);
+          if (a === undefined) throw new Error(`unexpected query ${q.sql}`);
+          if (a instanceof Error) throw a;
+          return [a, []];
+        },
+        destroy: () => {
+          fakeConn.destroyed++;
+        },
+      };
+    },
+  },
+}));
 
 /** Real SHOW GRANTS FOR CURRENT_USER() output from MySQL 5.7 / 8.0 / 8.4 and MariaDB. */
 const MYSQL8_ROOT = [
@@ -100,6 +121,32 @@ describe('analyzeGrants: not verifiable', () => {
   });
 });
 
+describe('analyzeGrants: mandatory roles', () => {
+  const RO = ['GRANT USAGE ON *.* TO `u`@`%`', 'GRANT SELECT ON `shop`.* TO `u`@`%`'];
+
+  it('read-only grants with mandatory_roles set are not verifiable (SET ROLE ALL activates them)', () => {
+    // MySQL 8.4, activate_all_roles_on_login=OFF: SHOW GRANTS lists neither the role nor its INSERT.
+    const a = analyzeGrants(RO, '`r_w`@`%`');
+    expect(a.status).toBe('unverifiable');
+    expect(a.offending).toEqual([]);
+    expect(a.unverifiable).toEqual([expect.stringMatching(/mandatory_roles \(`r_w`@`%`\).*SET ROLE/)]);
+  });
+
+  it.each<[string, string | null]>([
+    ['empty (MySQL default)', ''],
+    ['whitespace only', '  '],
+    ['variable unknown (MariaDB, MySQL 5.7)', null],
+  ])('no mandatory roles: %s', (_name, value) => {
+    expect(analyzeGrants(RO, value).status).toBe('read-only');
+  });
+
+  it('a write privilege still wins; the mandatory roles are reported too', () => {
+    const a = analyzeGrants(['GRANT SELECT, INSERT ON `shop`.* TO `u`@`%`'], 'r_w');
+    expect(a.status).toBe('write-capable');
+    expect(a.unverifiable).toHaveLength(1);
+  });
+});
+
 describe('parseGrantLine', () => {
   it('splits privileges, scope and GRANT OPTION', () => {
     expect(parseGrantLine('GRANT SELECT (`a`, `b`), SHOW VIEW ON `shop`.`v` TO `u`@`%` WITH GRANT OPTION')).toEqual({
@@ -121,7 +168,7 @@ describe('runGrantCheck', () => {
 
   it('read-only account: starts, logs one info line', async () => {
     const log = mkLog();
-    expect(await runGrantCheck(loadConfig(env), '1.1.1.1', log, async () => RO)).toBe(true);
+    expect(await runGrantCheck(loadConfig(env), '1.1.1.1', log, async () => ({ grants: RO, mandatoryRoles: '' }))).toBe(true);
     expect(log.info).toHaveBeenCalledTimes(1);
     expect(log.warn).not.toHaveBeenCalled();
     expect(log.error).not.toHaveBeenCalled();
@@ -129,7 +176,7 @@ describe('runGrantCheck', () => {
 
   it('refuse (default): write-capable account is refused, offending privileges listed', async () => {
     const log = mkLog();
-    expect(await runGrantCheck(loadConfig(env), '1.1.1.1', log, async () => RW)).toBe(false);
+    expect(await runGrantCheck(loadConfig(env), '1.1.1.1', log, async () => ({ grants: RW, mandatoryRoles: '' }))).toBe(false);
     expect(log.error).toHaveBeenCalledTimes(1);
     const msg = log.error.mock.calls[0][0] as string;
     expect(msg).toContain('INSERT ON `shop`.*, DELETE ON `shop`.*');
@@ -140,7 +187,7 @@ describe('runGrantCheck', () => {
 
   it('warn: write-capable account starts, one warning', async () => {
     const log = mkLog();
-    expect(await runGrantCheck(loadConfig({ ...env, DB_MCP_GRANT_CHECK: 'warn' }), '1.1.1.1', log, async () => RW)).toBe(true);
+    expect(await runGrantCheck(loadConfig({ ...env, DB_MCP_GRANT_CHECK: 'warn' }), '1.1.1.1', log, async () => ({ grants: RW, mandatoryRoles: '' }))).toBe(true);
     expect(log.warn).toHaveBeenCalledTimes(1);
     expect(log.error).not.toHaveBeenCalled();
     expect(log.warn.mock.calls[0][0]).toContain('INSERT ON `shop`.*');
@@ -149,11 +196,23 @@ describe('runGrantCheck', () => {
   it('unverifiable (role grant): refused under refuse, warning under warn', async () => {
     const lines = ['GRANT USAGE ON *.* TO `u`@`%`', 'GRANT `r`@`%` TO `u`@`%`'];
     const l1 = mkLog();
-    expect(await runGrantCheck(loadConfig(env), '1.1.1.1', l1, async () => lines)).toBe(false);
+    expect(await runGrantCheck(loadConfig(env), '1.1.1.1', l1, async () => ({ grants: lines, mandatoryRoles: '' }))).toBe(false);
     expect(l1.error.mock.calls[0][0]).toMatch(/could not be fully verified: role grant/);
     const l2 = mkLog();
-    expect(await runGrantCheck(loadConfig({ ...env, DB_MCP_GRANT_CHECK: 'warn' }), '1.1.1.1', l2, async () => lines)).toBe(true);
+    expect(await runGrantCheck(loadConfig({ ...env, DB_MCP_GRANT_CHECK: 'warn' }), '1.1.1.1', l2, async () => ({ grants: lines, mandatoryRoles: '' }))).toBe(true);
     expect(l2.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('mandatory roles: refused under refuse, one warning under warn', async () => {
+    const info = { grants: RO, mandatoryRoles: '`r_w`@`%`' };
+    const l1 = mkLog();
+    expect(await runGrantCheck(loadConfig(env), '1.1.1.1', l1, async () => info)).toBe(false);
+    expect(l1.error).toHaveBeenCalledTimes(1);
+    expect(l1.error.mock.calls[0][0]).toMatch(/could not be fully verified: the server sets mandatory_roles \(`r_w`@`%`\)/);
+    const l2 = mkLog();
+    expect(await runGrantCheck(loadConfig({ ...env, DB_MCP_GRANT_CHECK: 'warn' }), '1.1.1.1', l2, async () => info)).toBe(true);
+    expect(l2.warn).toHaveBeenCalledTimes(1);
+    expect(l2.error).not.toHaveBeenCalled();
   });
 
   it('connection failure: refused under refuse (fail closed), warning under warn', async () => {
@@ -169,8 +228,37 @@ describe('runGrantCheck', () => {
   });
 
   it('passes the pinned address to the fetcher, not the host name', async () => {
-    const fetch = vi.fn(async () => RO);
+    const fetch = vi.fn(async () => ({ grants: RO, mandatoryRoles: '' }));
     await runGrantCheck(loadConfig(env), '2606:4700:4700::1111', mkLog(), fetch);
     expect(fetch).toHaveBeenCalledWith(expect.objectContaining({ host: 'db.example.com', password: PASSWORD }), '2606:4700:4700::1111');
+  });
+});
+
+describe('fetchGrants', () => {
+  const env = { DB_HOST: 'db.example.com', DB_NAME: 'shop', DB_USER: 'u', DB_PASSWORD: 'pw' };
+  const SHOW = 'SHOW GRANTS FOR CURRENT_USER()';
+  const MANDATORY = 'SELECT @@global.mandatory_roles';
+  const sqlError = (errno: number, code: string) => Object.assign(new Error(code), { errno, code });
+  const reset = (mandatory: unknown[][] | Error) => {
+    fakeConn.answers = new Map<string, unknown[][] | Error>([[SHOW, [['GRANT SELECT ON `shop`.* TO `u`@`%`']]], [MANDATORY, mandatory]]);
+    fakeConn.destroyed = 0;
+  };
+
+  it('returns the SHOW GRANTS lines and mandatory_roles, and closes the connection', async () => {
+    reset([['`r_w`@`%`']]);
+    expect(await fetchGrants(loadConfig(env), '1.1.1.1')).toEqual({ grants: ['GRANT SELECT ON `shop`.* TO `u`@`%`'], mandatoryRoles: '`r_w`@`%`' });
+    expect(fakeConn.config).toEqual(expect.objectContaining({ host: '1.1.1.1', multipleStatements: false }));
+    expect(fakeConn.destroyed).toBe(1);
+  });
+
+  it('unknown system variable (MariaDB, MySQL 5.7): no mandatory roles, the check is not failed', async () => {
+    reset(sqlError(1193, 'ER_UNKNOWN_SYSTEM_VARIABLE'));
+    expect(await fetchGrants(loadConfig(env), '1.1.1.1')).toEqual({ grants: ['GRANT SELECT ON `shop`.* TO `u`@`%`'], mandatoryRoles: null });
+  });
+
+  it('any other error reading mandatory_roles fails the check (fail closed)', async () => {
+    reset(sqlError(1227, 'ER_SPECIFIC_ACCESS_DENIED_ERROR'));
+    await expect(fetchGrants(loadConfig(env), '1.1.1.1')).rejects.toThrow('ER_SPECIFIC_ACCESS_DENIED_ERROR');
+    expect(fakeConn.destroyed).toBe(1);
   });
 });

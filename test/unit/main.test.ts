@@ -127,7 +127,7 @@ describe('privilege check at startup', () => {
       lookup: publicDns,
       fetchGrants: async (_cfg, host) => {
         seenHost = host;
-        return ['GRANT USAGE ON *.* TO `u`@`%`', 'GRANT ALL PRIVILEGES ON `shop`.* TO `u`@`%`'];
+        return { grants: ['GRANT USAGE ON *.* TO `u`@`%`', 'GRANT ALL PRIVILEGES ON `shop`.* TO `u`@`%`'], mandatoryRoles: '' };
       },
     });
     expect(code).toBe(2);
