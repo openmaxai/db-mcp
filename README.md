@@ -33,12 +33,16 @@ claude mcp add-json database '{
     "DB_NAME": "shop",
     "DB_USER": "ai_readonly",
     "DB_PASSWORD": "<password of the read-only account>",
-    "DB_SSLMODE": "require"
+    "DB_SSLMODE": "require",
+    "npm_config_omit": "optional",
+    "npm_config_ignore_scripts": "true"
   }
 }'
 ```
 
 Any other MCP client works the same way: run `npx -y @openmaxai/db-mcp` with the environment below.
+
+The two `npm_config_*` entries only affect how `npx` installs the package. DBHub declares drivers for many databases (Oracle, SQL Server, PostgreSQL, MariaDB, ClickHouse…) as optional dependencies, and `ssh2` runs a native build script. This package brings its own MySQL driver and needs neither, so skipping optional dependencies and install scripts cuts the first install from about 95 MB to about 37 MB and runs no third-party install scripts on the agent's machine. The OpenMax connector template sets both.
 
 After adding the connection, ask the agent to list the tables once (`search_objects`). The server connects lazily, so a wrong password, a missing firewall rule or an unreachable host only shows up on the first tool call, as a readable tool error.
 
