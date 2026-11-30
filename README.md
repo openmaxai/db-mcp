@@ -4,9 +4,10 @@ A read-only stdio [MCP](https://modelcontextprotocol.io) server that lets an AI 
 
 | Guardrail | Value |
 |---|---|
-| Read-only | `execute_sql` runs only statements DBHub classifies as read-only, inside a read-only transaction |
-| Row limit | 500 rows per `SELECT` / `WITH` statement (DBHub rewrites the `LIMIT`); capped results carry `"truncated": true`. `SHOW` / `DESCRIBE` / `EXPLAIN` output is not capped. It is a guardrail against oversized results, not a hard guarantee (see [SECURITY.md](SECURITY.md)) |
-| Executable comments | SQL containing MySQL executable comments (`/*! ... */`, `/*M! ... */`) or optimizer hints (`/*+ ... */`) is rejected before it reaches DBHub, because MySQL runs them but DBHub's row limit ignores them. This also applies inside string literals |
+| Read-only account (hard boundary) | At startup db-mcp reads the account's `SHOW GRANTS` and refuses to start unless it holds only `SELECT`, `SHOW VIEW`, `SHOW DATABASES` or `USAGE` (see [Privilege check](#privilege-check)) |
+| Read-only mode (defence in depth) | `execute_sql` runs only statements DBHub classifies as read-only, inside a read-only transaction. These two DBHub layers are not independent: a batch that fools the classifier can end the read-only transaction itself. They are not a permission boundary |
+| Row limit | 500 rows per `SELECT` / `WITH` statement (DBHub rewrites the `LIMIT`); capped results carry `"truncated": true`. `SHOW` / `DESCRIBE` / `EXPLAIN` output is not capped. It is a best-effort guardrail against oversized results, not a hard guarantee: on servers whose `sql_mode` includes `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES`, quoting tricks may still hide a `LIMIT` from it (see [SECURITY.md](SECURITY.md), Known gap 9) |
+| No SQL comments | SQL containing `#`, `--` or `/*` anywhere (this includes `/*! ... */` executable comments and `/*+ ... */` optimizer hints) is rejected with `COMMENTS_NOT_ALLOWED` before it reaches DBHub, because DBHub and MySQL disagree about where comments end, which let comments hide statements and `LIMIT`s. This also applies inside string literals and quoted names (see [False positives](#comments-are-rejected-false-positives)) |
 | Query timeout | 30 seconds (server-side `max_execution_time` plus a client-side cancel) |
 | Connection timeout | 15 seconds |
 | Connection pool | at most 2 connections |
@@ -17,7 +18,7 @@ A read-only stdio [MCP](https://modelcontextprotocol.io) server that lets an AI 
 - The database must be reachable over the public internet. Loopback, private, link-local and cloud-metadata addresses are refused.
 - Logs go to stderr only (stdout carries the MCP protocol). Passwords and DSNs are never logged.
 
-> **Read-only mode is a guardrail, not a permission boundary.** Always connect with a dedicated read-only database account (see [Create a read-only account](#create-a-read-only-account)). See [SECURITY.md](SECURITY.md) for what DBHub's read-only mode does and does not stop.
+> **The account's privileges are the only hard write boundary.** DBHub's read-only mode is defence in depth, not a permission boundary. Always connect with a dedicated read-only database account (see [Create a read-only account](#create-a-read-only-account)); db-mcp checks this at startup. See [SECURITY.md](SECURITY.md) for what DBHub's read-only mode does and does not stop.
 
 Requires Node.js 22.5 or newer (DBHub uses the built-in `node:sqlite` module). On older versions the server exits with a readable error.
 
@@ -45,7 +46,7 @@ Any other MCP client works the same way: run `npx -y @openmaxai/db-mcp` with the
 
 The two `npm_config_*` entries only affect how `npx` installs the package. DBHub declares drivers for many databases (Oracle, SQL Server, PostgreSQL, MariaDB, ClickHouse…) as optional dependencies, and `ssh2` runs a native build script. This package brings its own MySQL driver and needs neither, so skipping optional dependencies and install scripts cuts the first install from about 95 MB to about 37 MB and runs no third-party install scripts on the agent's machine. The OpenMax connector template sets both.
 
-After adding the connection, ask the agent to list the tables once (`search_objects`). The server connects lazily, so a wrong password, a missing firewall rule or an unreachable host only shows up on the first tool call, as a readable tool error.
+After adding the connection, ask the agent to list the tables once (`search_objects`). The server connects once at startup to check the account's privileges: if the password is wrong, a firewall rule is missing, the host is unreachable or the account can write, it exits with code 2 and a readable message on stderr (your MCP client shows it as a failed server; check its log). With `DB_MCP_GRANT_CHECK=warn` these problems come back as tool errors on the first tool call instead.
 
 ## Configuration
 
@@ -59,6 +60,7 @@ After adding the connection, ask the agent to list the tables once (`search_obje
 | `DB_PASSWORD` | yes | | The only secret. Any characters are allowed; it is not trimmed. |
 | `DB_SSLMODE` | no | `require` | `require`: encrypted, certificate not verified. `disable`: plaintext, logs a warning. `verify-full` is not available in this version (see [Host check](#host-check)). |
 | `DB_MCP_LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, or `error` (stderr). |
+| `DB_MCP_GRANT_CHECK` | no | `refuse` | What to do when the account can write or its privileges cannot be verified: `refuse` (exit 2) or `warn` (start, log a warning once). See [Privilege check](#privilege-check). |
 
 The configuration is checked at startup. If something is missing or invalid, the server exits with code 2 and lists every problem it found. The password is never printed, even when it was pasted into the wrong variable.
 
@@ -73,9 +75,25 @@ The host name is resolved once, at startup. The server then connects only to an 
 
 Private databases, SSH tunnels and VPNs are out of scope for this version. If you need one, run DBHub yourself inside your network and connect to it as a remote MCP server.
 
+### Privilege check
+
+Before starting DBHub, db-mcp connects once (same address, TLS mode and credentials) and runs `SHOW GRANTS FOR CURRENT_USER()`.
+
+- **Allowed**, at any scope: `SELECT`, `SHOW VIEW`, `SHOW DATABASES`, `USAGE`.
+- **Write-capable**: any other privilege at any scope, including column-level ones (`UPDATE (qty)`), `ALL [PRIVILEGES]`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER`, `INDEX`, `CREATE TEMPORARY TABLES`, `LOCK TABLES`, `EXECUTE`, `CREATE ROUTINE`, `ALTER ROUTINE`, `EVENT`, `TRIGGER`, `FILE`, `SUPER`, `PROCESS`, `RELOAD`, `SHUTDOWN`, `REPLICATION ...`, dynamic privileges (`..._ADMIN`, ...), `PROXY` and `WITH GRANT OPTION`.
+- **Not verifiable**: role grants (the privileges of a role are not listed by `SHOW GRANTS`), output it cannot parse, or a failed connection.
+
+With `DB_MCP_GRANT_CHECK=refuse` (the default) a write-capable or unverifiable account makes the server exit with code 2; the message lists the offending privileges (never the password). With `DB_MCP_GRANT_CHECK=warn` the server starts and logs the same message once to stderr (it is not repeated in tool results). The check runs at startup only: restart the agent session after changing the account's grants.
+
+> **Pending owner confirmation:** the default is `refuse`; the original plan was "warn only". Switching the default is a one-line change (`DEFAULT_GRANT_CHECK` in `src/config.ts`).
+
+### Comments are rejected (false positives)
+
+Any `#`, `--` or `/*` in the SQL is rejected, also inside a string literal or quoted name, because db-mcp cannot know the server's `sql_mode` and quoting rules. For example `WHERE color = '#fff'`, `LIKE '%--%'` and `SELECT 1--1` are refused. Write them without the sequence: `CONCAT('color ', CHAR(35 USING utf8mb4), 'fff')` for `#`, `CONCAT('-', '-')` for `--`, `CONCAT('/', '*')` for `/*`, `1 - -1` for `1--1`. The error message tells the agent this.
+
 ## Create a read-only account
 
-Create a dedicated account that can only read the database you connect, and connect with that account only. db-mcp's read-only mode is the second line of defence; the account is the first.
+Create a dedicated account that can only read the database you connect, and connect with that account only. The account's privileges are the hard boundary (db-mcp checks them at startup); db-mcp's read-only mode is defence in depth. Grant privileges directly, not through a role: roles cannot be verified and are refused.
 
 ```sql
 -- Replace shop with your database name. Use a long random password.
@@ -94,7 +112,7 @@ ALTER USER 'ai_readonly'@'%' WITH MAX_USER_CONNECTIONS 5;
 
 ## Network access (egress)
 
-The connection to your database is opened **from the machine where the agent runs**, not from an OpenMax server. Your database must be reachable from that machine over the public internet. Keep `DB_SSLMODE` at `require` (the default) so the traffic is encrypted.
+The connection to your database is opened **from the machine where the agent runs**, not from an OpenMax server. Your database must be reachable from that machine over the public internet. Keep `DB_SSLMODE` at `require` (the default) so the traffic is encrypted. `require` does not verify the server certificate, so an attacker who can intercept traffic between the agent machine and the database could read the password and the results (SECURITY.md Known gap 8; this risk is not yet accepted by the owner for release).
 
 ## Data and credential caveats
 
@@ -108,19 +126,20 @@ The connection to your database is opened **from the machine where the agent run
 | Tool | Description |
 |---|---|
 | `search_objects` | Lists schemas, tables, views, columns, indexes and routines, with a LIKE pattern. Use it first to learn the schema. |
-| `execute_sql` | Runs read-only SQL: `SELECT`, `WITH`, `SHOW`, `DESCRIBE` / `DESC`, `EXPLAIN`. Several statements separated by `;` are allowed if every one is read-only. Writes, DDL, `SET`, `CALL`, `LOAD_FILE()`, `INTO OUTFILE` and so on are rejected, usually by DBHub's check with `READONLY_VIOLATION`; a few forms that pass that check (such as `DESC ANALYZE DELETE ...`) are stopped by the read-only transaction instead and come back as an execution error. SQL with executable comments or optimizer hints is rejected with `EXECUTABLE_COMMENT_NOT_ALLOWED`. |
+| `execute_sql` | Runs read-only SQL: `SELECT`, `WITH`, `SHOW`, `DESCRIBE` / `DESC`, `EXPLAIN`. Several statements separated by `;` are allowed if every one is read-only. Writes, DDL, `SET`, `CALL`, `LOAD_FILE()`, `INTO OUTFILE` and so on are rejected, usually by DBHub's check with `READONLY_VIOLATION`; a few forms that pass that check (such as `DESC ANALYZE DELETE ...`) are stopped by the read-only transaction instead and come back as an execution error. Neither check is a guarantee (a batch that fools the classifier can end the read-only transaction); only the read-only account is. SQL containing comments (`#`, `--`, `/*`) is rejected with `COMMENTS_NOT_ALLOWED`. |
 
-Results and errors are DBHub's JSON format. Connection problems (wrong password, unreachable host, missing allow-list entry) come back as tool errors such as `SOURCE_UNREACHABLE`, not as a server crash.
+Results and errors are DBHub's JSON format. Connection problems are found by the startup privilege check (exit code 2, see [Privilege check](#privilege-check)); a problem that appears later, or any problem under `DB_MCP_GRANT_CHECK=warn`, comes back as a tool error such as `SOURCE_UNREACHABLE`, not as a server crash.
 
 ## How it works
 
 On start, db-mcp:
 
 1. checks the Node.js version, validates the environment and checks the host;
-2. writes a DBHub config file (`dbhub.toml`, mode 0600) into a new private temporary directory (mode 0700). The file holds the guardrails, the host, the port and the SSL mode. The user name, database name and password are not written to disk: the file references `${DB_USER}`, `${DB_NAME}` and `${DB_PASSWORD}`, which DBHub reads from its environment;
-3. starts the pinned DBHub with `--transport stdio --config <file>`, inside that directory, with a minimal environment (no `DSN`, `DB_*`, `TRANSPORT`, `NODE_OPTIONS`, API keys or other variables from the agent's environment);
-4. relays the MCP messages between the client and DBHub through a small JSON-RPC proxy: everything passes through unchanged, except `tools/call` requests containing MySQL executable comments or optimizer hints, which are answered with a tool error and never reach DBHub. The SQL text is not logged;
-5. redacts DBHub's stderr, and deletes the directory when DBHub exits (DBHub exits when the client closes stdin) or on `SIGINT` / `SIGTERM` / `SIGHUP`.
+2. connects once to the checked address and checks the account's privileges with `SHOW GRANTS` (exit 2 if it can write, under the default `DB_MCP_GRANT_CHECK=refuse`);
+3. writes a DBHub config file (`dbhub.toml`, mode 0600) into a new private temporary directory (mode 0700). The file holds the guardrails, the host, the port and the SSL mode. The user name, database name and password are not written to disk: the file references `${DB_USER}`, `${DB_NAME}` and `${DB_PASSWORD}`, which DBHub reads from its environment;
+4. starts the pinned DBHub with `--transport stdio --config <file>`, inside that directory, with a minimal environment (no `DSN`, `DB_*`, `TRANSPORT`, `NODE_OPTIONS`, API keys or other variables from the agent's environment);
+5. relays the MCP messages between the client and DBHub through a small JSON-RPC proxy: everything passes through unchanged, except `tools/call` requests containing `#`, `--` or `/*`, which are answered with a tool error and never reach DBHub. The SQL text is not logged;
+6. redacts DBHub's stderr, and deletes the directory when DBHub exits (DBHub exits when the client closes stdin) or on `SIGINT` / `SIGTERM` / `SIGHUP`.
 
 ## Development
 
@@ -131,7 +150,7 @@ npm test                                # unit tests
 DB_MCP_IT=1 npm run test:integration    # needs Docker: starts mysql:8.4 automatically
 ```
 
-Without `DB_MCP_IT=1` the integration tests are skipped. To use an existing MySQL 8 server instead of Docker, set `DB_MCP_IT_HOST` (and optionally `DB_MCP_IT_PORT`, `DB_MCP_IT_ROOT_USER`, `DB_MCP_IT_ROOT_PASSWORD`). The tests create a `dbmcp_it` database and three `dbmcp_*` accounts.
+Without `DB_MCP_IT=1` the integration tests are skipped. To use an existing MySQL 8 server instead of Docker, set `DB_MCP_IT_HOST` (and optionally `DB_MCP_IT_PORT`, `DB_MCP_IT_ROOT_USER`, `DB_MCP_IT_ROOT_PASSWORD`). The tests create a `dbmcp_it` database, five `dbmcp_*` accounts and a `dbmcp_reader` role.
 
 DBHub is pinned to an exact version in `package.json` and `package-lock.json`. To upgrade it, change the version, re-run the security review in [SECURITY.md](SECURITY.md) against the new release, run both test suites, and release a new db-mcp version.
 
@@ -143,8 +162,9 @@ Releases are serialized (`concurrency` with `queue: max`): if a run's `publish` 
 
 ## 中文说明（摘要）
 
-- 用途：让 AI Agent 用自然语言**只读**查询 MySQL。底层是锁定版本的 DBHub，护栏写死：只读、每条 `SELECT` 最多 500 行（尽力而为的护栏，不是硬保证；`SHOW` / `DESCRIBE` / `EXPLAIN` 不限行）、查询 30 秒超时、连接 15 秒超时、最多 2 个连接。含 MySQL 可执行注释（`/*! */`、`/*M! */`）或优化器提示（`/*+ */`）的 SQL 一律拒绝（字符串里出现也拒绝）。
-- 环境变量：`DB_TYPE`（默认 `mysql`，本版只支持 MySQL）、`DB_HOST`、`DB_PORT`（默认 3306）、`DB_NAME`、`DB_USER`、`DB_PASSWORD`、`DB_SSLMODE`（默认 `require`，可选 `disable`；本版不支持 `verify-full`）。
+- 用途：让 AI Agent 用自然语言**只读**查询 MySQL。底层是锁定版本的 DBHub，护栏写死：只读、每条 `SELECT` 最多 500 行（尽力而为的护栏，不是硬保证；`SHOW` / `DESCRIBE` / `EXPLAIN` 不限行）、查询 30 秒超时、连接 15 秒超时、最多 2 个连接。SQL 中出现 `#`、`--` 或 `/*`（含可执行注释 `/*! */` 和优化器提示 `/*+ */`）一律拒绝（`COMMENTS_NOT_ALLOWED`），字符串和带引号的名字里出现也拒绝；字面量 `#` 请写成 `CHAR(35 USING utf8mb4)`，`--`、`/*` 用 `CONCAT` 拼接。
+- 写入的硬边界只有账号权限。启动时 db-mcp 会执行 `SHOW GRANTS FOR CURRENT_USER()`：只允许 `SELECT`、`SHOW VIEW`、`SHOW DATABASES`、`USAGE`；其他任何权限、`WITH GRANT OPTION`、角色授权或无法解析的结果都视为不合格。`DB_MCP_GRANT_CHECK=refuse`（默认）时退出码 2 并列出越权的权限；`warn` 时照常启动，只在 stderr 记一次警告。默认值 `refuse` 尚待 owner 确认（原计划为只警告），改默认值只需改一行。DBHub 的只读分类器和只读事务只是纵深防御，两者并不独立；500 行上限是尽力而为的护栏。
+- 环境变量：`DB_TYPE`（默认 `mysql`，本版只支持 MySQL）、`DB_HOST`、`DB_PORT`（默认 3306）、`DB_NAME`、`DB_USER`、`DB_PASSWORD`、`DB_SSLMODE`（默认 `require`，可选 `disable`；本版不支持 `verify-full`）、`DB_MCP_GRANT_CHECK`（`refuse` / `warn`）。
 - 启动时只解析一次 `DB_HOST`，之后只连接校验过的 IP（优先 IPv4，否则 IPv6），防止 DNS rebinding；数据库 DNS 变更（如主备切换）后需重启 Agent 会话。
 - **必须使用只读账号**，建号 SQL 见上文「Create a read-only account」：只授 `SELECT, SHOW VIEW`，不要给 `FILE` / `SUPER` 等权限；敏感列可用视图隔离。
 - 连接从 **Agent 所在机器**发起，数据库需能从公网访问；请保持 SSL 开启（`DB_SSLMODE=require`）。内网、回环、云元数据地址会被拒绝。
