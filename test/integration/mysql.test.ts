@@ -310,12 +310,15 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
           await root.end();
         }
 
-        // The gap: with activate_all_roles_on_login=OFF (default) SHOW GRANTS shows
-        // only the account's own SELECT, yet SET ROLE ALL makes INSERT work.
+        // The gap: with activate_all_roles_on_login=OFF (default) SHOW GRANTS FOR CURRENT_USER()
+        // shows only the account's own SELECT, yet SET ROLE ALL makes INSERT work. Plain
+        // SHOW GRANTS, which db-mcp runs, lists the mandatory role.
         const ro = await mysql.createConnection({ host: info!.host, port: info!.port, user: info!.ro.user, password: info!.ro.password, ssl: { rejectUnauthorized: false } });
         try {
           const [g] = await ro.query({ sql: 'SHOW GRANTS FOR CURRENT_USER()', rowsAsArray: true });
           expect((g as string[][]).flat().join('\n')).not.toMatch(/INSERT|dbmcp_writer/);
+          const [plain] = await ro.query({ sql: 'SHOW GRANTS', rowsAsArray: true });
+          expect((plain as string[][]).flat()).toContain(`GRANT \`dbmcp_writer\`@\`%\` TO \`${info!.ro.user}\`@\`%\``);
           await ro.query('SET ROLE ALL');
           await ro.query('START TRANSACTION');
           await ro.query(`INSERT INTO \`${db}\`.items (id, name, qty) VALUES (5001, 'mandatory', 1)`);
@@ -327,7 +330,8 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
         const r = await startupExit(envFor(info!.ro));
         expect(r.started).toBe(false);
         expect(r.code).toBe(2);
-        expect(r.stderr).toMatch(/could not be fully verified: the server sets mandatory_roles \(dbmcp_writer\)/);
+        expect(r.stderr).toMatch(/could not be fully verified: role grant \(`dbmcp_writer`@`%`\)/);
+        expect(r.stderr).toMatch(/the server sets mandatory_roles \(dbmcp_writer\)/);
         expect(r.stderr).not.toContain('starting DBHub');
         expect(await itemCount()).toBe(1000);
       });

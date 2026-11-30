@@ -23,7 +23,7 @@ vi.mock('mysql2/promise', () => ({
   },
 }));
 
-/** Real SHOW GRANTS FOR CURRENT_USER() output from MySQL 5.7 / 8.0 / 8.4 and MariaDB. */
+/** Real SHOW GRANTS output from MySQL 5.7 / 8.0 / 8.4 and MariaDB. */
 const MYSQL8_ROOT = [
   'GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, SHUTDOWN, PROCESS, FILE, REFERENCES, INDEX, ALTER, SHOW DATABASES, SUPER, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER, CREATE TABLESPACE, CREATE ROLE, DROP ROLE ON *.* TO `root`@`%` WITH GRANT OPTION',
   'GRANT ALLOW_NONEXISTENT_DEFINER,APPLICATION_PASSWORD_ADMIN,AUDIT_ABORT_EXEMPT,AUDIT_ADMIN,AUTHENTICATION_POLICY_ADMIN,BACKUP_ADMIN,BINLOG_ADMIN,BINLOG_ENCRYPTION_ADMIN,CLONE_ADMIN,CONNECTION_ADMIN,ENCRYPTION_KEY_ADMIN,FIREWALL_EXEMPT,FLUSH_OPTIMIZER_COSTS,FLUSH_STATUS,FLUSH_TABLES,FLUSH_USER_RESOURCES,GROUP_REPLICATION_ADMIN,GROUP_REPLICATION_STREAM,INNODB_REDO_LOG_ARCHIVE,INNODB_REDO_LOG_ENABLE,PASSWORDLESS_USER_ADMIN,PERSIST_RO_VARIABLES_ADMIN,REPLICATION_APPLIER,REPLICATION_SLAVE_ADMIN,RESOURCE_GROUP_ADMIN,RESOURCE_GROUP_USER,ROLE_ADMIN,SENSITIVE_VARIABLES_OBSERVER,SERVICE_CONNECTION_ADMIN,SESSION_VARIABLES_ADMIN,SET_ANY_DEFINER,SHOW_ROUTINE,SYSTEM_USER,SYSTEM_VARIABLES_ADMIN,TABLE_ENCRYPTION_ADMIN,TELEMETRY_LOG_ADMIN,TRANSACTION_GTID_TAG,XA_RECOVER_ADMIN ON *.* TO `root`@`%` WITH GRANT OPTION',
@@ -45,6 +45,12 @@ describe('analyzeGrants: read-only accounts', () => {
     ['MariaDB ed25519 auth', ["GRANT USAGE ON *.* TO `ro`@`%` IDENTIFIED VIA ed25519 USING 'ZIgUREUg5PVgQ6LskhXmO+eZLS0nC8be6HPjYWR4YJY'", 'GRANT SELECT ON `shop`.* TO `ro`@`%`']],
     ['partial revoke (only removes privileges)', ['GRANT SELECT ON *.* TO `u`@`%`', 'REVOKE SELECT ON `mysql`.* FROM `u`@`%`']],
     ['lower case, trailing semicolon', ['grant select, show view on `shop`.* to `u`@`%`;']],
+    // MariaDB 11.4 plain SHOW GRANTS: read-only privileges granted to PUBLIC.
+    ['MariaDB SELECT granted TO PUBLIC', [
+      "GRANT USAGE ON *.* TO `ro`@`%` IDENTIFIED BY PASSWORD '*9F75CEF7FD0C75DC40611DD8F86B6FFF569BF56D'",
+      'GRANT SELECT ON `shop`.* TO `ro`@`%`',
+      'GRANT SELECT ON *.* TO PUBLIC',
+    ]],
   ])('%s', (_name, lines) => {
     expect(analyzeGrants(lines)).toEqual({ status: 'read-only', offending: [], unverifiable: [] });
   });
@@ -68,6 +74,16 @@ describe('analyzeGrants: write-capable accounts', () => {
     ['MariaDB DELETE HISTORY', ['GRANT SELECT, DELETE HISTORY ON `shop`.* TO `u`@`%`'], ['DELETE HISTORY ON `shop`.*']],
     ['REFERENCES and CREATE VIEW', ['GRANT SELECT, REFERENCES, CREATE VIEW ON `shop`.* TO `u`@`%`'], ['REFERENCES ON `shop`.*', 'CREATE VIEW ON `shop`.*']],
     ['partial revoke does not hide the grant', ['GRANT SELECT, INSERT ON *.* TO `u`@`%`', 'REVOKE INSERT ON `mysql`.* FROM `u`@`%`'], ['INSERT ON *.*']],
+    // MariaDB 10.11+: privileges granted TO PUBLIC apply to every account, without SET ROLE.
+    // Exact plain SHOW GRANTS output of a SELECT-only account on MariaDB 11.4 after
+    // `GRANT INSERT, DELETE ON poc.* TO PUBLIC` (SHOW GRANTS FOR CURRENT_USER() omits the last line).
+    ['MariaDB write privileges granted TO PUBLIC', [
+      "GRANT USAGE ON *.* TO `g_pub`@`%` IDENTIFIED BY PASSWORD '*9F75CEF7FD0C75DC40611DD8F86B6FFF569BF56D'",
+      'GRANT SELECT ON `poc`.* TO `g_pub`@`%`',
+      'GRANT INSERT, DELETE ON `poc`.* TO PUBLIC',
+    ], ['INSERT ON `poc`.* (granted to PUBLIC)', 'DELETE ON `poc`.* (granted to PUBLIC)']],
+    ['MariaDB column-level UPDATE granted TO PUBLIC', ['GRANT SELECT ON `poc`.* TO `u`@`%`', 'GRANT UPDATE (`id`) ON `poc`.`t` TO PUBLIC'], ['UPDATE ON `poc`.`t` (granted to PUBLIC)']],
+    ['a user named PUBLIC is an ordinary grantee', ['GRANT SELECT, INSERT ON `shop`.* TO `PUBLIC`@`%`'], ['INSERT ON `shop`.*']],
   ])('%s', (_name, lines, offending) => {
     const a = analyzeGrants(lines);
     expect(a.status).toBe('write-capable');
@@ -125,7 +141,8 @@ describe('analyzeGrants: mandatory roles', () => {
   const RO = ['GRANT USAGE ON *.* TO `u`@`%`', 'GRANT SELECT ON `shop`.* TO `u`@`%`'];
 
   it('read-only grants with mandatory_roles set are not verifiable (SET ROLE ALL activates them)', () => {
-    // MySQL 8.4, activate_all_roles_on_login=OFF: SHOW GRANTS lists neither the role nor its INSERT.
+    // MySQL 8.4, activate_all_roles_on_login=OFF: SHOW GRANTS FOR CURRENT_USER() lists neither the
+    // role nor its INSERT. The variable alone is enough to refuse.
     const a = analyzeGrants(RO, '`r_w`@`%`');
     expect(a.status).toBe('unverifiable');
     expect(a.offending).toEqual([]);
@@ -138,6 +155,15 @@ describe('analyzeGrants: mandatory roles', () => {
     ['variable unknown (MariaDB, MySQL 5.7)', null],
   ])('no mandatory roles: %s', (_name, value) => {
     expect(analyzeGrants(RO, value).status).toBe('read-only');
+  });
+
+  it('MySQL 8.4 plain SHOW GRANTS lists the mandatory role as a role line; both reasons are reported', () => {
+    // Exact plain SHOW GRANTS output with mandatory_roles='r_w', activate_all_roles_on_login=OFF.
+    const a = analyzeGrants(['GRANT USAGE ON *.* TO `g_ro`@`%`', 'GRANT SELECT, SHOW VIEW ON `poc`.* TO `g_ro`@`%`', 'GRANT `r_w`@`%` TO `g_ro`@`%`'], 'r_w');
+    expect(a.status).toBe('unverifiable');
+    expect(a.unverifiable).toEqual([expect.stringMatching(/^role grant \(`r_w`@`%`\)/), expect.stringMatching(/mandatory_roles \(r_w\)/)]);
+    // Without the variable (e.g. a proxy answering it with 1193) the role line still refuses.
+    expect(analyzeGrants(['GRANT SELECT ON `poc`.* TO `g_ro`@`%`', 'GRANT `r_w`@`%` TO `g_ro`@`%`'], null).status).toBe('unverifiable');
   });
 
   it('a write privilege still wins; the mandatory roles are reported too', () => {
@@ -154,7 +180,13 @@ describe('parseGrantLine', () => {
       privileges: ['SELECT', 'SHOW VIEW'],
       scope: '`shop`.`v`',
       grantOption: true,
+      toPublic: false,
     });
+  });
+
+  it('recognises the unquoted PUBLIC grantee (MariaDB 10.11+) only', () => {
+    expect(parseGrantLine('GRANT INSERT, DELETE ON `poc`.* TO PUBLIC')).toEqual({ kind: 'grant', privileges: ['INSERT', 'DELETE'], scope: '`poc`.*', grantOption: false, toPublic: true });
+    expect(parseGrantLine("GRANT INSERT ON `poc`.* TO 'PUBLIC'@'%'")).toEqual(expect.objectContaining({ toPublic: false }));
   });
 });
 
@@ -236,7 +268,8 @@ describe('runGrantCheck', () => {
 
 describe('fetchGrants', () => {
   const env = { DB_HOST: 'db.example.com', DB_NAME: 'shop', DB_USER: 'u', DB_PASSWORD: 'pw' };
-  const SHOW = 'SHOW GRANTS FOR CURRENT_USER()';
+  // Plain SHOW GRANTS: the FOR CURRENT_USER() form omits MariaDB PUBLIC grants and MySQL mandatory roles.
+  const SHOW = 'SHOW GRANTS';
   const MANDATORY = 'SELECT @@global.mandatory_roles';
   const sqlError = (errno: number, code: string) => Object.assign(new Error(code), { errno, code });
   const reset = (mandatory: unknown[][] | Error) => {

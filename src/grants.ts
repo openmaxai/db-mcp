@@ -6,8 +6,14 @@
  * tokenizer mismatch lets a batch COMMIT the read-only transaction and switch
  * the session back to READ WRITE (R2-P1). So before DBHub starts, db-mcp
  * connects once with the same address, TLS mode and credentials, runs
- * `SHOW GRANTS FOR CURRENT_USER()`, reads `@@global.mandatory_roles` and
- * accepts only read privileges.
+ * `SHOW GRANTS` (no FOR clause), reads `@@global.mandatory_roles` and accepts
+ * only read privileges.
+ *
+ * Plain `SHOW GRANTS` rather than `SHOW GRANTS FOR CURRENT_USER()`: for the
+ * current session it also lists what the account holds without its own grant
+ * rows, which the FOR form leaves out. On MariaDB 10.11+ that is the
+ * privileges granted `TO PUBLIC` (always in effect, no SET ROLE needed); on
+ * MySQL 8 it is the server's mandatory roles, as a `GRANT role TO user` line.
  *
  * The parser is deliberately conservative: anything it does not fully
  * understand (unknown statement shapes) or cannot bound (role grants and
@@ -113,7 +119,7 @@ function renderScope(tokens: Token[]): string {
 }
 
 type LineResult =
-  | { kind: 'grant'; privileges: string[]; scope: string; grantOption: boolean }
+  | { kind: 'grant'; privileges: string[]; scope: string; grantOption: boolean; toPublic: boolean }
   | { kind: 'role'; roles: string }
   | { kind: 'revoke' }
   | { kind: 'unparseable'; reason: string };
@@ -176,7 +182,9 @@ export function parseGrantLine(line: string): LineResult {
   for (let k = 0; k + 2 < tail.length; k++) {
     if (isWord(tail[k], 'WITH') && isWord(tail[k + 1], 'GRANT') && isWord(tail[k + 2], 'OPTION')) grantOption = true;
   }
-  return { kind: 'grant', privileges, scope: renderScope(t.slice(onIdx + 1, toIdx)), grantOption };
+  // MariaDB 10.11+: `GRANT ... TO PUBLIC` applies to every account.
+  const toPublic = isWord(tail[0], 'PUBLIC');
+  return { kind: 'grant', privileges, scope: renderScope(t.slice(onIdx + 1, toIdx)), grantOption, toPublic };
 }
 
 /**
@@ -194,8 +202,9 @@ export function analyzeGrants(lines: string[], mandatoryRoles: string | null = n
     const r = parseGrantLine(line);
     if (r.kind === 'grant') {
       grants++;
-      for (const p of r.privileges) if (!READ_ONLY_PRIVILEGES.has(p)) add(offending, `${p} ON ${r.scope}`);
-      if (r.grantOption) add(offending, `GRANT OPTION ON ${r.scope}`);
+      const to = r.toPublic ? ' (granted to PUBLIC)' : '';
+      for (const p of r.privileges) if (!READ_ONLY_PRIVILEGES.has(p)) add(offending, `${p} ON ${r.scope}${to}`);
+      if (r.grantOption) add(offending, `GRANT OPTION ON ${r.scope}${to}`);
     } else if (r.kind === 'role') {
       add(unverifiable, `role grant (${r.roles}): the session can activate the role's privileges with SET ROLE, so SHOW GRANTS does not bound them`);
     } else if (r.kind === 'unparseable') {
@@ -204,9 +213,11 @@ export function analyzeGrants(lines: string[], mandatoryRoles: string | null = n
   });
   const mandatory = mandatoryRoles?.trim();
   if (mandatory) {
-    // Granted to every account without a GRANT line; with
-    // activate_all_roles_on_login=OFF their privileges are not in SHOW GRANTS
-    // either, yet SET ROLE ALL turns them on.
+    // Granted to every account. Plain SHOW GRANTS lists them as a role line
+    // too (SHOW GRANTS FOR CURRENT_USER() does not); the variable is read as
+    // well so that the check does not depend on that one output detail. With
+    // activate_all_roles_on_login=OFF their privileges are not expanded in
+    // SHOW GRANTS, yet SET ROLE ALL turns them on.
     add(unverifiable, `the server sets mandatory_roles (${mandatory}): every account holds these roles and can activate their privileges with SET ROLE`);
   }
   if (!grants && !unverifiable.length) unverifiable.push('SHOW GRANTS returned no GRANT lines');
@@ -215,7 +226,7 @@ export function analyzeGrants(lines: string[], mandatoryRoles: string | null = n
 }
 
 export interface GrantInfo {
-  /** SHOW GRANTS FOR CURRENT_USER(), one line per row. */
+  /** SHOW GRANTS (current session, no FOR clause), one line per row. */
   grants: string[];
   /** `@@global.mandatory_roles`; null if the server has no such variable (MariaDB, MySQL before 8.0). */
   mandatoryRoles: string | null;
@@ -229,7 +240,7 @@ const ER_UNKNOWN_SYSTEM_VARIABLE = 1193;
 /**
  * Connect once, the way DBHub will (pinned address, same TLS options as
  * DBHub 2.1.0's `mysqlSslOptions`, same connect timeout), and read
- * SHOW GRANTS FOR CURRENT_USER() and `@@global.mandatory_roles`.
+ * SHOW GRANTS and `@@global.mandatory_roles`.
  *
  * Servers without mandatory roles (MariaDB, MySQL 5.7) answer the variable
  * with "unknown system variable"; that one error means "no mandatory roles"
@@ -249,7 +260,7 @@ export const fetchGrants: FetchGrants = async (cfg, connectHost) => {
   });
   try {
     const timeout = GUARDRAILS.connectionTimeoutSeconds * 1000;
-    const [rows] = await conn.query({ sql: 'SHOW GRANTS FOR CURRENT_USER()', rowsAsArray: true, timeout });
+    const [rows] = await conn.query({ sql: 'SHOW GRANTS', rowsAsArray: true, timeout });
     const grants = (rows as unknown[][]).map((r) => String(r[0]));
     let mandatoryRoles: string | null;
     try {

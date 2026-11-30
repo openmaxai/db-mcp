@@ -77,12 +77,12 @@ Private databases, SSH tunnels and VPNs are out of scope for this version. If yo
 
 ### Privilege check
 
-Before starting DBHub, db-mcp connects once (same address, TLS mode and credentials), runs `SHOW GRANTS FOR CURRENT_USER()` and reads `@@global.mandatory_roles`.
+Before starting DBHub, db-mcp connects once (same address, TLS mode and credentials), runs `SHOW GRANTS` and reads `@@global.mandatory_roles`. Plain `SHOW GRANTS` (without `FOR CURRENT_USER()`) also lists what the account holds through no grant row of its own: privileges granted `TO PUBLIC` (MariaDB 10.11+, in effect for every account without `SET ROLE`) and the server's mandatory roles (MySQL 8).
 
 - **Allowed**, at any scope: `SELECT`, `SHOW VIEW`, `SHOW DATABASES`, `USAGE`.
-- **Write-capable**: any other privilege at any scope, including column-level ones (`UPDATE (qty)`), `ALL [PRIVILEGES]`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER`, `INDEX`, `CREATE TEMPORARY TABLES`, `LOCK TABLES`, `EXECUTE`, `CREATE ROUTINE`, `ALTER ROUTINE`, `EVENT`, `TRIGGER`, `FILE`, `SUPER`, `PROCESS`, `RELOAD`, `SHUTDOWN`, `REPLICATION ...`, dynamic privileges (`..._ADMIN`, ...), `PROXY` and `WITH GRANT OPTION`.
-- **Not verifiable**: role grants and a non-empty server-wide `mandatory_roles` (the session can switch a role's privileges on with `SET ROLE`, so what `SHOW GRANTS` lists for the current session does not bound what it can do), output it cannot parse, or a failed connection. On servers without `mandatory_roles` (MariaDB, MySQL 5.7) the "unknown system variable" error is read as "no mandatory roles"; any other error reading it fails the check.
-- **Not seen**: views and stored routines that run with their definer's privileges (`SQL SECURITY DEFINER`); only the account's own grants are checked. See [SECURITY.md](SECURITY.md), Known gap 13.
+- **Write-capable**: any other privilege at any scope, held directly or granted `TO PUBLIC` (MariaDB; reported as `... (granted to PUBLIC)`), including column-level ones (`UPDATE (qty)`), `ALL [PRIVILEGES]`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER`, `INDEX`, `CREATE TEMPORARY TABLES`, `LOCK TABLES`, `EXECUTE`, `CREATE ROUTINE`, `ALTER ROUTINE`, `EVENT`, `TRIGGER`, `FILE`, `SUPER`, `PROCESS`, `RELOAD`, `SHUTDOWN`, `REPLICATION ...`, dynamic privileges (`..._ADMIN`, ...), `PROXY` and `WITH GRANT OPTION`.
+- **Not verifiable**: role grants and a non-empty server-wide `mandatory_roles` (the session can switch a role's privileges on with `SET ROLE`, so what `SHOW GRANTS` lists for the current session does not bound what it can do), output it cannot parse, or a failed connection. Mandatory roles show up both as a role line in `SHOW GRANTS` and in the variable; the variable is read as well so the check does not depend on that one output detail. On servers without `mandatory_roles` (MariaDB, MySQL 5.7) the "unknown system variable" error is read as "no mandatory roles"; any other error reading it fails the check.
+- **Not seen**: views and stored routines that run with their definer's privileges (`SQL SECURITY DEFINER`); only the privileges `SHOW GRANTS` lists for the session are checked. See [SECURITY.md](SECURITY.md), Known gap 13.
 
 With `DB_MCP_GRANT_CHECK=refuse` (the default) a write-capable or unverifiable account makes the server exit with code 2; the message lists the offending privileges (never the password). With `DB_MCP_GRANT_CHECK=warn` the server starts and logs the same message once to stderr (it is not repeated in tool results). The check runs at startup only: restart the agent session after changing the account's grants.
 
@@ -148,10 +148,10 @@ On start, db-mcp:
 npm install
 npm run build
 npm test                                # unit tests
-DB_MCP_IT=1 npm run test:integration    # needs Docker: starts mysql:8.4 automatically
+DB_MCP_IT=1 npm run test:integration    # needs Docker: starts mysql:8.4 and mariadb:11.4 automatically
 ```
 
-Without `DB_MCP_IT=1` the integration tests are skipped. To use an existing MySQL 8 server instead of Docker, set `DB_MCP_IT_HOST` (and optionally `DB_MCP_IT_PORT`, `DB_MCP_IT_ROOT_USER`, `DB_MCP_IT_ROOT_PASSWORD`). The tests create a `dbmcp_it` database, five `dbmcp_*` accounts and a `dbmcp_reader` role; one test briefly creates a `dbmcp_writer` role and sets it as the server's `mandatory_roles`, and resets `mandatory_roles` to empty afterwards, so use a server where nothing else depends on that variable.
+Without `DB_MCP_IT=1` the integration tests are skipped. With Docker they also start a `mariadb:11.4` container for the MariaDB `PUBLIC` grant tests. To use an existing MySQL 8 server instead of Docker, set `DB_MCP_IT_HOST` (and optionally `DB_MCP_IT_PORT`, `DB_MCP_IT_ROOT_USER`, `DB_MCP_IT_ROOT_PASSWORD`). The tests create a `dbmcp_it` database, five `dbmcp_*` accounts and a `dbmcp_reader` role; one test briefly creates a `dbmcp_writer` role and sets it as the server's `mandatory_roles`, and an `afterEach` hook resets `mandatory_roles` to empty and drops the role (also when the test fails or times out), so use a server where nothing else depends on that variable. With `DB_MCP_IT_HOST` the MariaDB tests are skipped unless you also set `DB_MCP_IT_MARIADB_HOST` (and optionally `DB_MCP_IT_MARIADB_PORT`, `DB_MCP_IT_MARIADB_ROOT_USER`, `DB_MCP_IT_MARIADB_ROOT_PASSWORD`) to a MariaDB 10.11+ server; they create a `dbmcp_it` database and a `dbmcp_ro` account there, briefly grant `INSERT, DELETE ON dbmcp_it.*` `TO PUBLIC`, and revoke it in an `afterEach` hook.
 
 DBHub is pinned to an exact version in `package.json` and `package-lock.json`. To upgrade it, change the version, re-run the security review in [SECURITY.md](SECURITY.md) against the new release, run both test suites, and release a new db-mcp version.
 
@@ -164,7 +164,7 @@ Releases are serialized (`concurrency` with `queue: max`): if a run's `publish` 
 ## 中文说明（摘要）
 
 - 用途：让 AI Agent 用自然语言**只读**查询 MySQL。底层是锁定版本的 DBHub，护栏写死：只读、每条 `SELECT` 最多 500 行（尽力而为的护栏，不是硬保证；`SHOW` / `DESCRIBE` / `EXPLAIN` 不限行）、查询 30 秒超时、连接 15 秒超时、最多 2 个连接。SQL 中出现 `#`、`--` 或 `/*`（含可执行注释 `/*! */` 和优化器提示 `/*+ */`）一律拒绝（`COMMENTS_NOT_ALLOWED`），字符串和带引号的名字里出现也拒绝；字面量 `#` 请写成 `CHAR(35 USING utf8mb4)`，`--`、`/*` 用 `CONCAT` 拼接。
-- 写入的硬边界只有账号权限。启动时 db-mcp 会执行 `SHOW GRANTS FOR CURRENT_USER()`：只允许 `SELECT`、`SHOW VIEW`、`SHOW DATABASES`、`USAGE`；其他任何权限、`WITH GRANT OPTION`、角色授权或服务器设置了 `mandatory_roles`（会话可以用 `SET ROLE` 启用角色的权限，`SHOW GRANTS` 框不住会话实际能用的权限）、无法解析的结果都视为不合格。检查看不到以 definer 权限运行的视图和例程（`SQL SECURITY DEFINER`）。`DB_MCP_GRANT_CHECK=refuse`（默认）时退出码 2 并列出越权的权限；`warn` 时照常启动，只在 stderr 记一次警告。默认值 `refuse` 尚待 owner 确认（原计划为只警告），改默认值只需改一行。DBHub 的只读分类器和只读事务只是纵深防御，两者并不独立；500 行上限是尽力而为的护栏。
+- 写入的硬边界只有账号权限。启动时 db-mcp 会执行 `SHOW GRANTS`（不带 `FOR CURRENT_USER()`，这样 MariaDB 10.11+ 授给 `PUBLIC` 的权限和 MySQL 8 的 mandatory roles 也会列出）：只允许 `SELECT`、`SHOW VIEW`、`SHOW DATABASES`、`USAGE`；其他任何权限、`WITH GRANT OPTION`、角色授权或服务器设置了 `mandatory_roles`（会话可以用 `SET ROLE` 启用角色的权限，`SHOW GRANTS` 框不住会话实际能用的权限）、无法解析的结果都视为不合格。检查看不到以 definer 权限运行的视图和例程（`SQL SECURITY DEFINER`）。`DB_MCP_GRANT_CHECK=refuse`（默认）时退出码 2 并列出越权的权限；`warn` 时照常启动，只在 stderr 记一次警告。默认值 `refuse` 尚待 owner 确认（原计划为只警告），改默认值只需改一行。DBHub 的只读分类器和只读事务只是纵深防御，两者并不独立；500 行上限是尽力而为的护栏。
 - 环境变量：`DB_TYPE`（默认 `mysql`，本版只支持 MySQL）、`DB_HOST`、`DB_PORT`（默认 3306）、`DB_NAME`、`DB_USER`、`DB_PASSWORD`、`DB_SSLMODE`（默认 `require`，可选 `disable`；本版不支持 `verify-full`）、`DB_MCP_GRANT_CHECK`（`refuse` / `warn`）。
 - 启动时只解析一次 `DB_HOST`，之后只连接校验过的 IP（优先 IPv4，否则 IPv6），防止 DNS rebinding；数据库 DNS 变更（如主备切换）后需重启 Agent 会话。
 - **必须使用只读账号**，建号 SQL 见上文「Create a read-only account」：只授 `SELECT, SHOW VIEW`，不要给 `FILE` / `SUPER` 等权限；敏感列可用视图隔离。
