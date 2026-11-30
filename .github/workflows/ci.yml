@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - name: Integration tests (MySQL 8 via Docker)
+        env:
+          DB_MCP_IT: '1'
+        run: npm run test:integration
+      - run: npm pack --dry-run
+
+  # Minimum-runtime gate. The dev toolchain (Vitest/Rolldown) cannot start on
+  # the oldest Node we support, so instead of running the test suite there we
+  # build + pack on Node 22 and then install ONLY the packed tarball (runtime
+  # deps, no dev toolchain) on the engines minimum and smoke-start the server.
+  # --engine-strict makes CI fail if any runtime dependency raises its own
+  # engines floor above ours. Keep MIN_NODE in sync with package.json engines.
+  min-node-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MIN_NODE: 22.5.0
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Setup Node 22 (build toolchain)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Check MIN_NODE matches package.json engines
+        run: |
+          ENGINES="$(node -p "require('./package.json').engines.node")"
+          if [ "$ENGINES" != ">=$MIN_NODE" ]; then
+            echo "::error::MIN_NODE=$MIN_NODE but package.json engines.node is '$ENGINES'"
+            exit 1
+          fi
+      - name: Pack tarball
+        run: |
+          mkdir -p "$RUNNER_TEMP/pack"
+          npm pack --pack-destination "$RUNNER_TEMP/pack"
+      - name: Setup Node ${{ env.MIN_NODE }} (minimum supported runtime)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.MIN_NODE }}
+      - name: Install packed tarball and smoke-start the server
+        run: |
+          set -euo pipefail
+          node --version
+          TARBALL="$(ls "$RUNNER_TEMP"/pack/*.tgz)"
+          SMOKE_DIR="$RUNNER_TEMP/smoke"
+          mkdir -p "$SMOKE_DIR"
+          cd "$SMOKE_DIR"
+          npm init -y >/dev/null
+          npm install --engine-strict --omit=dev --no-audit --no-fund "$TARBALL"
+          node "$GITHUB_WORKSPACE/scripts/smoke-packed.mjs" node_modules/@openmaxai/db-mcp/dist/index.js
+
+  # Gate for the release tooling (release.yml never runs on PRs): offline
+  # tests in .github/scripts/test/ -- provenance verifier fixtures, the
+  # verify job's decision logic, the GITHUB_ENV/OUTPUT writer, and static
+  # checks of release.yml's job graph -- plus actionlint (with shellcheck)
+  # over every workflow.
+  release-verifier:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # The verifier loads the sigstore libs BUNDLED inside npm (no added
+      # deps), and that module layout is not a public npm API -- so the tests
+      # must run against exactly the npm release.yml pins. Keep in sync with
+      # NPM_VERSION in release.yml.
+      NPM_VERSION: 10.9.7
+      ACTIONLINT_VERSION: 1.7.12
+      # sha256 of actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz, from the
+      # release's actionlint_${ACTIONLINT_VERSION}_checksums.txt.
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Pin npm
+        run: |
+          set -euo pipefail
+          npm install -g "npm@${NPM_VERSION}"
+          GOT="$(npm --version)"
+          if [ "$GOT" != "$NPM_VERSION" ]; then
+            echo "::error::npm is $GOT after pinning, want $NPM_VERSION"; exit 1
+          fi
+      - name: Check NPM_VERSION matches release.yml
+        run: |
+          set -euo pipefail
+          if ! grep -Eq "^  NPM_VERSION: ${NPM_VERSION}\$" .github/workflows/release.yml; then
+            echo "::error::release.yml NPM_VERSION differs from ci.yml NPM_VERSION=${NPM_VERSION}"; exit 1
+          fi
+      - name: Release tooling tests (offline fixtures + release.yml structure)
+        run: |
+          set -euo pipefail
+          NPM_MODULES_DIR="$(npm root -g)/npm/node_modules" node --test .github/scripts/test/*.test.cjs
+      - name: Install actionlint (checksum-verified)
+        run: |
+          set -euo pipefail
+          TGZ="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$TGZ" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${TGZ}"
+          echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/$TGZ" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$TGZ" -C "$RUNNER_TEMP/bin" actionlint
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: actionlint (+ shellcheck on run scripts)
+        run: |
+          set -euo pipefail
+          # actionlint silently skips shell checks when shellcheck is absent.
+          shellcheck --version
+          actionlint -version
+          actionlint -color -shellcheck="$(command -v shellcheck)"

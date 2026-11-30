@@ -1,0 +1,57 @@
+{
+  "name": "@openmaxai/db-mcp",
+  "version": "0.1.0",
+  "description": "Read-only stdio MCP server for MySQL: wraps a pinned DBHub with fixed guardrails (read-only, 500 rows, 30 s query timeout).",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/openmaxai/db-mcp.git"
+  },
+  "homepage": "https://github.com/openmaxai/db-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/openmaxai/db-mcp/issues"
+  },
+  "type": "module",
+  "bin": {
+    "db-mcp": "dist/index.js"
+  },
+  "main": "dist/index.js",
+  "files": [
+    "dist",
+    "README.md",
+    "SECURITY.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.json && chmod +x dist/index.js",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "test": "vitest run --config vitest.config.ts",
+    "test:integration": "npm run build && vitest run --config vitest.integration.config.ts",
+    "prepack": "npm run build"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "database",
+    "mysql",
+    "sql",
+    "read-only",
+    "dbhub"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "@bytebase/dbhub": "2.1.0",
+    "mysql2": "3.26.0"
+  },
+  "devDependencies": {
+    "@iarna/toml": "^2.2.5",
+    "@types/node": "^26.6.2",
+    "typescript": "^7.0.2",
+    "vitest": "^5.0.1"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
