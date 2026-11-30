@@ -2,12 +2,23 @@
  * A small stdio JSON-RPC proxy between the MCP client and DBHub.
  *
  * Everything is passed through byte-for-byte, except `tools/call` requests
- * whose arguments contain a MySQL executable comment (`/*!...*\/`, also the
- * MariaDB `/*M!...*\/` form) or an optimizer hint (`/*+...*\/`). DBHub treats
- * those as comments when it applies the row cap, but MySQL executes them, so
- * `SELECT ... LIMIT 0 /*!, 200000 *\/` would return 200,000 rows and a hint
- * such as `/*+ MAX_EXECUTION_TIME(...) *\/` could lift the query timeout. Such
- * a request is answered with a normal MCP tool error and never reaches DBHub.
+ * whose arguments contain a SQL comment introducer anywhere: `#`, `--` or
+ * `/*` (which also covers MySQL executable comments `/*!`, `/*M!` and
+ * optimizer hints `/*+`). Such a request is answered with a normal MCP tool
+ * error (COMMENTS_NOT_ALLOWED) and never reaches DBHub.
+ *
+ * Why all comments: DBHub 2.1.0's MySQL tokenizer disagrees with MySQL about
+ * where comments start and end. It does not know `#` line comments at all
+ * (R2-P1/P2), it treats `/*!` and `/*M!` as code, and its row limiter only
+ * uses the default quoting rules while the server may run with
+ * NO_BACKSLASH_ESCAPES or ANSI_QUOTES. Every such disagreement can hide SQL
+ * from the classifier or a LIMIT from the row limiter: `SELECT 1 # '\n;
+ * COMMIT; SET SESSION TRANSACTION READ WRITE; DELETE ...; SELECT 2 -- '` is
+ * one SELECT to DBHub but five statements to MySQL. Rejecting every comment
+ * introducer, inside string literals too, removes the whole class without
+ * having to know the server's sql_mode. The cost is a false positive on
+ * strings that contain these sequences; the error message tells the agent to
+ * build them with CHAR(35 USING utf8mb4) / CONCAT instead.
  *
  * Framing follows the MCP SDK's stdio transport (ReadBuffer in
  * @modelcontextprotocol/core): messages are separated by "\n" (0x0A), a
@@ -17,35 +28,35 @@
  * line, are passed on / dropped exactly as the SDK would treat them.
  *
  * The check is a plain substring test on every string (keys and values) in
- * the request's params, after JSON decoding, so `/*!` escapes do not
- * hide it. DBHub's statement splitter only cuts the SQL into trimmed
- * substrings and re-joins them with "; ", so a sequence absent from the
- * whole text cannot appear in any statement. A `/*!` inside a quoted string
- * literal is rejected too (false positive, accepted for this version).
+ * the request's params, after JSON decoding, so JSON escapes do not hide it.
+ * DBHub's statement splitter only cuts the SQL into trimmed substrings and
+ * re-joins them with "; ", so a sequence absent from the whole text cannot
+ * appear in any statement.
  */
 
 import type { Readable, Writable } from 'node:stream';
 
-/** `/*!`, `/*M!` (MariaDB) and `/*+`, any case. */
-export const EXECUTABLE_COMMENT_RE = /\/\*(?:!|\+|m!)/i;
+/** Any SQL comment introducer: `#`, `--` (with or without a following space) or `/*`. */
+export const COMMENT_RE = /#|--|\/\*/;
 
-export const REJECT_CODE = 'EXECUTABLE_COMMENT_NOT_ALLOWED';
+export const REJECT_CODE = 'COMMENTS_NOT_ALLOWED';
 export const REJECT_MESSAGE =
-  'MySQL executable comments (/*! ... */) and optimizer hints (/*+ ... */) are not allowed. ' +
-  'Remove them (a plain /* comment */ is fine) and run the query again.';
+  'SQL comments are not allowed: remove every comment (# ..., -- ..., /* ... */, including /*! */ and /*+ */ hints) and run the query again. ' +
+  'This also applies inside string literals: for a literal # use CHAR(35 USING utf8mb4) (for example CONCAT(\'color \', CHAR(35 USING utf8mb4), \'fff\')), ' +
+  'and build -- or /* with CONCAT (for example CONCAT(\'-\', \'-\') or CONCAT(\'/\', \'*\')).';
 
 /** Same limit as the MCP SDK's stdio ReadBuffer: DBHub would refuse anything larger anyway. */
 export const MAX_LINE_BYTES = 10 * 1024 * 1024;
 
-/** True if any string in `value` (object keys included) contains an executable comment. */
-export function containsExecutableComment(value: unknown, depth = 0): boolean {
-  if (typeof value === 'string') return EXECUTABLE_COMMENT_RE.test(value);
+/** True if any string in `value` (object keys included) contains a comment introducer. */
+export function containsComment(value: unknown, depth = 0): boolean {
+  if (typeof value === 'string') return COMMENT_RE.test(value);
   // JSON.parse output is a tree; the depth bound only guards the stack.
   if (depth > 200) return true;
-  if (Array.isArray(value)) return value.some((v) => containsExecutableComment(v, depth + 1));
+  if (Array.isArray(value)) return value.some((v) => containsComment(v, depth + 1));
   if (value !== null && typeof value === 'object') {
     for (const [k, v] of Object.entries(value)) {
-      if (EXECUTABLE_COMMENT_RE.test(k) || containsExecutableComment(v, depth + 1)) return true;
+      if (COMMENT_RE.test(k) || containsComment(v, depth + 1)) return true;
     }
   }
   return false;
@@ -54,7 +65,7 @@ export function containsExecutableComment(value: unknown, depth = 0): boolean {
 function isBlockedCall(msg: unknown): msg is { id?: unknown; params?: unknown } {
   if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) return false;
   const m = msg as { method?: unknown; params?: unknown };
-  return m.method === 'tools/call' && containsExecutableComment(m.params);
+  return m.method === 'tools/call' && containsComment(m.params);
 }
 
 function rejection(id: string | number): object {
@@ -81,8 +92,8 @@ export type Verdict =
 
 /**
  * Decide what to do with one line (without its "\n"). Only `tools/call`
- * requests (or notifications, or batch members) carrying an executable
- * comment are stopped; everything else, including unparseable lines, is
+ * requests (or notifications, or batch members) carrying a comment
+ * introducer are stopped; everything else, including unparseable lines, is
  * forwarded unchanged. A batch containing a blocked call is not forwarded at
  * all (DBHub's SDK does not accept batches anyway); its blocked requests get
  * an error result in a batch reply.
@@ -199,7 +210,7 @@ export function startProxy(o: ProxyOptions): void {
         toServer(line);
         return;
       }
-      o.log.warn(`rejected ${v.blocked} tools/call request(s) containing a MySQL executable comment or optimizer hint (not forwarded to DBHub)`);
+      o.log.warn(`rejected ${v.blocked} tools/call request(s) containing a SQL comment (not forwarded to DBHub)`);
       if (v.reply) reply(v.reply);
     },
     (bytes) => o.log.warn(`dropped a client message of ${bytes} bytes (limit ${o.maxLineBytes ?? MAX_LINE_BYTES})`),

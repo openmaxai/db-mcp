@@ -3,14 +3,15 @@ import { describe, expect, it } from 'vitest';
 import {
   LineSplitter,
   REJECT_CODE,
-  containsExecutableComment,
+  containsComment,
   inspectLine,
   startProxy,
 } from '../../src/proxy.js';
 
 const call = (sql: string, id: unknown = 1) => JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'execute_sql', arguments: { sql } } });
 
-describe('containsExecutableComment', () => {
+describe('containsComment', () => {
+  // R1: executable comments and optimizer hints (kept as a subset of the comment ban).
   it.each([
     'SELECT * FROM t LIMIT 0 /*!, 200000 */',
     'SELECT 1 /*!50000 ; DELETE FROM t */',
@@ -20,21 +21,54 @@ describe('containsExecutableComment', () => {
     'select 1 /*m! x */',
     "SELECT '/*!' AS s", // inside a string literal: rejected too (accepted false positive)
     'SELECT 1; SELECT 2 /*! , 3 */', // second statement after splitting
-  ])('flags %s', (sql) => {
-    expect(containsExecutableComment(sql)).toBe(true);
+  ])('flags executable comment / hint %s', (sql) => {
+    expect(containsComment(sql)).toBe(true);
   });
 
-  it.each(['SELECT 1 /* plain comment */', 'SELECT 1 /**/', 'SELECT 1 /* ! not executable */', 'SELECT 2/3*4', 'SELECT 1 -- /*', 'SELECT "*!/"'])(
-    'allows %s',
-    (sql) => {
-      expect(containsExecutableComment(sql)).toBe(false);
-    },
-  );
+  // R2: every comment introducer, anywhere.
+  it.each([
+    // R2-P1 PoC: one SELECT to DBHub, five statements to MySQL.
+    "SELECT 1 # '\n; COMMIT; SET SESSION TRANSACTION READ WRITE; DELETE FROM items WHERE id = 4; UPDATE items SET qty = qty + 1000 WHERE id = 5; SELECT 2 -- '",
+    // R2-P2 PoCs: a LIMIT that only DBHub sees.
+    'SELECT a.id, b.id AS b FROM items a JOIN items b WHERE b.id <= 200 # LIMIT 1',
+    'SELECT a.id, b.id AS b FROM items a JOIN items b LIMIT 0 # x\n, 200000',
+    // sql_mode variants (NO_BACKSLASH_ESCAPES / ANSI_QUOTES).
+    "SELECT 'x\\', a.id FROM items a JOIN items b -- ' LIMIT 1",
+    'SELECT "x\\", a.id FROM items a JOIN items b -- " LIMIT 1',
+    'SELECT 1 #',
+    'SELECT 1#x',
+    'SELECT 1 -- x',
+    'SELECT 1 --x', // MySQL needs "-- " for a comment; still rejected
+    'SELECT 1--1', // arithmetic, false positive (accepted)
+    'SELECT 1 /* plain comment */',
+    'SELECT 1 /**/',
+    'SELECT 1 /* ! not executable */',
+    'SELECT 1 -- /*',
+    "SELECT * FROM t WHERE color = '#fff'", // false positive (use CHAR(35))
+    "SELECT * FROM t WHERE note LIKE '%--%'", // false positive (use CONCAT)
+    'SELECT `a#b` FROM t', // inside a quoted identifier, too
+  ])('flags %s', (sql) => {
+    expect(containsComment(sql)).toBe(true);
+  });
+
+  it.each([
+    'SELECT 2/3*4',
+    'SELECT "*!/"',
+    'SELECT 1 - -1',
+    'SELECT 1 * / 2',
+    "SELECT CONCAT('color ', CHAR(35 USING utf8mb4), 'fff')",
+    "SELECT * FROM t WHERE note LIKE CONCAT('%', '-', '-', '%')",
+    'SELECT id, name FROM items WHERE id IN (1, 1000) ORDER BY id',
+  ])('allows %s', (sql) => {
+    expect(containsComment(sql)).toBe(false);
+  });
 
   it('walks nested values and keys', () => {
-    expect(containsExecutableComment({ a: [{ b: 'x /*! y */' }] })).toBe(true);
-    expect(containsExecutableComment({ '/*+': 1 })).toBe(true);
-    expect(containsExecutableComment({ a: [1, null, true, 'ok'] })).toBe(false);
+    expect(containsComment({ a: [{ b: 'x /*! y */' }] })).toBe(true);
+    expect(containsComment({ a: [{ b: 'x # y' }] })).toBe(true);
+    expect(containsComment({ '/*+': 1 })).toBe(true);
+    expect(containsComment({ '--': 1 })).toBe(true);
+    expect(containsComment({ a: [1, null, true, 'ok'] })).toBe(false);
   });
 });
 
@@ -50,7 +84,8 @@ describe('inspectLine', () => {
     expect(msg).toMatchObject({ jsonrpc: '2.0', id: 7, result: { isError: true } });
     const body = JSON.parse(msg.result.content[0].text);
     expect(body).toMatchObject({ success: false, code: REJECT_CODE });
-    expect(body.error).toContain('MySQL executable comments (/*! ... */)');
+    expect(body.error).toContain('SQL comments are not allowed');
+    expect(body.error).toContain('CHAR(35 USING utf8mb4)');
     expect(msg.result.content[0].text).not.toContain('200000');
   });
 
@@ -63,6 +98,18 @@ describe('inspectLine', () => {
     expect(v(call('x').replace('"x"', '"SELECT 1 \\u002f*! , 2 */"')).forward).toBe(false);
     expect(v(call('x').replace('"x"', '"SELECT 1 \\/*! , 2 */"')).forward).toBe(false);
     expect(v(call('x').replace('"tools/call"', '"\\u0074ools\\/call"').replace('"x"', '"/*!*/"')).forward).toBe(false);
+  });
+
+  it('R2 PoCs (# line comments) are rejected, also when # or - are JSON-escaped', () => {
+    const p1 = "SELECT 1 # '\n; COMMIT; SET SESSION TRANSACTION READ WRITE; DELETE FROM items WHERE id = 4; SELECT 2 -- '";
+    const r = v(call(p1, 11));
+    expect(r.forward).toBe(false);
+    if (r.forward) return;
+    expect(JSON.parse(JSON.parse(r.reply!).result.content[0].text)).toMatchObject({ success: false, code: 'COMMENTS_NOT_ALLOWED' });
+    expect(r.reply).not.toContain('DELETE');
+    expect(v(call('x').replace('"x"', '"SELECT 1 \\u0023 LIMIT 1"')).forward).toBe(false);
+    expect(v(call('x').replace('"x"', '"SELECT 1 \\u002d- x"')).forward).toBe(false);
+    expect(v(call('x').replace('"x"', '"SELECT 1 \\u002D\\u002d x"')).forward).toBe(false);
   });
 
   it('handles a CRLF-terminated line like the SDK (trailing \\r ignored)', () => {
@@ -92,7 +139,7 @@ describe('inspectLine', () => {
 
   it.each([
     call('SELECT * FROM items LIMIT 10'),
-    call('SELECT 1 /* fine */'),
+    call("SELECT CONCAT('a', CHAR(35), 'b') AS s"),
     JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
     JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { note: '/*! not a tool call */' } }),
     JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1 } }),
