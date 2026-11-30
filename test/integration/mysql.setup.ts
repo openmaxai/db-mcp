@@ -6,9 +6,11 @@
  * - otherwise: start a throwaway container (DB_MCP_IT_IMAGE, default mysql:8.4;
  *   wait up to DB_MCP_IT_WAIT_MS, default 300000, for it to accept connections).
  *
- * Creates database `dbmcp_it` with a 1000-row table and three accounts:
- * a read-only one, a read-write one (to prove DBHub's read-only layer works on
- * its own) and a read-only one whose password contains @:/#'" and ${...}.
+ * Creates database `dbmcp_it` with a 1000-row table and these accounts:
+ * a read-only one, a read-write one (refused by the startup privilege check;
+ * started with DB_MCP_GRANT_CHECK=warn to exercise DBHub's own read-only
+ * layers), a read-only one whose password contains @:/#'" and ${...}, one
+ * with a column-level UPDATE and one whose SELECT comes from a role.
  */
 import { execFileSync } from 'node:child_process';
 import mysql from 'mysql2/promise';
@@ -21,6 +23,8 @@ export interface MySqlInfo {
   ro: { user: string; password: string };
   rw: { user: string; password: string };
   special: { user: string; password: string };
+  colUpdate: { user: string; password: string };
+  roleOnly: { user: string; password: string };
   root: { user: string; password: string };
 }
 
@@ -68,6 +72,8 @@ export default async function setup(project: TestProject) {
     ro: { user: 'dbmcp_ro', password: 'ro-Pass-1' },
     rw: { user: 'dbmcp_rw', password: 'rw-Pass-1' },
     special: { user: 'dbmcp_special', password: `p@ss:/#'"w0rd\${HOME}%41` },
+    colUpdate: { user: 'dbmcp_colupd', password: 'colupd-Pass-1' },
+    roleOnly: { user: 'dbmcp_role', password: 'role-Pass-1' },
     root: { user: process.env.DB_MCP_IT_ROOT_USER ?? 'root', password: process.env.DB_MCP_IT_ROOT_PASSWORD ?? 'root' },
   };
 
@@ -105,7 +111,7 @@ export default async function setup(project: TestProject) {
   await c.query(`CREATE TABLE \`${db}\`.items (id INT PRIMARY KEY, name VARCHAR(50) NOT NULL, qty INT NOT NULL)`);
   const rows = Array.from({ length: 1000 }, (_, i) => [i + 1, `item-${i + 1}`, i % 17]);
   await c.query(`INSERT INTO \`${db}\`.items (id, name, qty) VALUES ?`, [rows]);
-  for (const a of [info.ro, info.rw, info.special]) {
+  for (const a of [info.ro, info.rw, info.special, info.colUpdate, info.roleOnly]) {
     await c.query('DROP USER IF EXISTS ?@?', [a.user, '%']);
     await c.query('CREATE USER ?@? IDENTIFIED BY ?', [a.user, '%', a.password]);
   }
@@ -113,6 +119,13 @@ export default async function setup(project: TestProject) {
   await c.query(`GRANT SELECT, SHOW VIEW ON \`${db}\`.* TO ?@?`, [info.ro.user, '%']);
   await c.query(`GRANT SELECT, SHOW VIEW ON \`${db}\`.* TO ?@?`, [info.special.user, '%']);
   await c.query(`GRANT ALL PRIVILEGES ON \`${db}\`.* TO ?@?`, [info.rw.user, '%']);
+  await c.query(`GRANT SELECT ON \`${db}\`.* TO ?@?`, [info.colUpdate.user, '%']);
+  await c.query(`GRANT UPDATE (qty) ON \`${db}\`.items TO ?@?`, [info.colUpdate.user, '%']);
+  await c.query("DROP ROLE IF EXISTS 'dbmcp_reader'");
+  await c.query("CREATE ROLE 'dbmcp_reader'");
+  await c.query(`GRANT SELECT ON \`${db}\`.* TO 'dbmcp_reader'`);
+  await c.query("GRANT 'dbmcp_reader' TO ?@?", [info.roleOnly.user, '%']);
+  await c.query("SET DEFAULT ROLE 'dbmcp_reader' TO ?@?", [info.roleOnly.user, '%']);
   await c.end();
 
   project.provide('mysql', info);

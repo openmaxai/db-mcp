@@ -2,10 +2,11 @@
  * Plan §11 integration cases against a real MySQL 8. Run with:
  *   DB_MCP_IT=1 npm run test:integration
  */
+import { spawn } from 'node:child_process';
 import net from 'node:net';
 import mysql from 'mysql2/promise';
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
-import { bin, errorText, startServer, statements, type Server } from './helpers.js';
+import { bin, errorText, runner, startServer, statements, type Server } from './helpers.js';
 
 const info = inject('mysql');
 const enabled = process.env.DB_MCP_IT === '1' && info !== null;
@@ -24,6 +25,27 @@ function envFor(account: { user: string; password: string }, extra: Record<strin
   };
 }
 
+/** Start the test runner and wait for it to exit on its own (startup refusal). */
+function startupExit(env: Record<string, string>): Promise<{ code: number | null; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [runner], { env: { PATH: process.env.PATH ?? '', ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
+    let err = '';
+    child.stderr!.setEncoding('utf8');
+    child.stderr!.on('data', (d: string) => (err += d));
+    child.on('close', (code) => resolve({ code, stderr: err }));
+  });
+}
+
+async function item(id: number): Promise<{ qty: number } | undefined> {
+  const c = await mysql.createConnection({ host: info!.host, port: info!.port, user: info!.root.user, password: info!.root.password });
+  try {
+    const [rows] = await c.query(`SELECT qty FROM \`${info!.database}\`.items WHERE id = ?`, [id]);
+    return (rows as any)[0];
+  } finally {
+    await c.end();
+  }
+}
+
 async function itemCount(): Promise<number> {
   const c = await mysql.createConnection({ host: info!.host, port: info!.port, user: info!.root.user, password: info!.root.password });
   try {
@@ -40,7 +62,9 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
 
   beforeAll(async () => {
     ro = await startServer(envFor(info!.ro));
-    rw = await startServer(envFor(info!.rw));
+    // The RW account is refused by the privilege check by default; `warn` lets the
+    // tests below show what DBHub's own read-only layers do on their own.
+    rw = await startServer(envFor(info!.rw, { DB_MCP_GRANT_CHECK: 'warn' }));
   });
   afterAll(async () => {
     await ro?.close();
@@ -125,8 +149,17 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
     if (!r.isError) expect(Number(statements(r)[0].rows[0].s)).toBe(1);
   }, 60_000);
 
-  it('⑥ wrong password and unreachable address come back as readable tool errors', async () => {
-    const bad = await startServer(envFor({ user: info!.ro.user, password: 'definitely-wrong' }));
+  it('⑥ wrong password and unreachable address: refused at startup (exit 2) by default, readable tool errors under warn', async () => {
+    const wrong = envFor({ user: info!.ro.user, password: 'definitely-wrong' });
+    const r1 = await startupExit(wrong);
+    expect(r1.code).toBe(2);
+    expect(r1.stderr).toMatch(/Could not check the database account's privileges \(ER_ACCESS_DENIED_ERROR/);
+    expect(r1.stderr).not.toContain('definitely-wrong');
+    const r2 = await startupExit({ ...envFor(info!.ro), DB_PORT: '1' });
+    expect(r2.code).toBe(2);
+    expect(r2.stderr).toMatch(/Could not check the database account's privileges \(ECONNREFUSED/);
+
+    const bad = await startServer({ ...wrong, DB_MCP_GRANT_CHECK: 'warn' });
     try {
       const r = await bad.callTool('execute_sql', { sql: 'SELECT 1' });
       expect(r.isError).toBe(true);
@@ -135,7 +168,7 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
     } finally {
       await bad.close();
     }
-    const down = await startServer({ ...envFor(info!.ro), DB_PORT: '1' });
+    const down = await startServer({ ...envFor(info!.ro), DB_PORT: '1', DB_MCP_GRANT_CHECK: 'warn' });
     try {
       const r = await down.callTool('execute_sql', { sql: 'SELECT 1' });
       expect(r.isError).toBe(true);
@@ -172,17 +205,96 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
 
   it('P2: the row cap can not be bypassed with an executable comment (PoC: LIMIT 0 /*!, 200000 */)', async () => {
     const poc = 'SELECT a.id, b.id AS b FROM items a CROSS JOIN items b LIMIT 0 /*!, 200000 */';
-    for (const sql of [poc, 'SELECT * FROM items LIMIT 10 /*!, 1000 */', 'SELECT /*+ MAX_EXECUTION_TIME(100000000) */ * FROM items', 'SELECT * FROM items LIMIT 0 /*M!, 1000 */']) {
+    for (const sql of [poc, 'SELECT * FROM items LIMIT 10 /*!, 1000 */', 'SELECT /*+ MAX_EXECUTION_TIME(100000000) */ * FROM items', 'SELECT * FROM items LIMIT 0 /*M!, 1000 */', 'SELECT /* hi */ COUNT(*) AS n FROM items']) {
       const r = await ro.callTool('execute_sql', { sql });
       expect(r.isError, sql).toBe(true);
-      expect(errorText(r), sql).toContain('MySQL executable comments (/*! ... */)');
-      expect(errorText(r), sql).toContain('EXECUTABLE_COMMENT_NOT_ALLOWED');
+      expect(errorText(r), sql).toContain('SQL comments are not allowed');
+      expect(errorText(r), sql).toContain('COMMENTS_NOT_ALLOWED');
     }
     // The SQL text is never logged.
     expect(ro.stderr()).not.toContain('200000');
-    // Ordinary comments still work, and the server keeps serving after a rejection.
-    const [s] = statements(await ro.callTool('execute_sql', { sql: 'SELECT /* hi */ COUNT(*) AS n FROM items' }));
+    // The server keeps serving after a rejection.
+    const [s] = statements(await ro.callTool('execute_sql', { sql: 'SELECT COUNT(*) AS n FROM items' }));
     expect(Number(s.rows[0].n)).toBe(1000);
+  });
+
+  it('R2-P1: the # comment PoC (in-batch COMMIT + SET SESSION ... READ WRITE + DELETE) is rejected, nothing is written', async () => {
+    const before = await itemCount();
+    const qty5 = (await item(5))!.qty;
+    const pocs = [
+      "SELECT 1 # '\n; COMMIT; SET SESSION TRANSACTION READ WRITE; DELETE FROM items WHERE id = 4; UPDATE items SET qty = qty + 1000 WHERE id = 5; SELECT 2 -- '",
+      "SELECT 1 # '\n; DELETE FROM items WHERE id = 4; SELECT 2 -- '",
+      "SELECT 1 #'\n; COMMIT; SET SESSION TRANSACTION READ WRITE; DELETE FROM items WHERE id = 4; SELECT 2 #'",
+    ];
+    for (const sql of pocs) {
+      const r = await rw.callTool('execute_sql', { sql });
+      expect(r.isError, sql).toBe(true);
+      expect(errorText(r), sql).toContain('COMMENTS_NOT_ALLOWED');
+    }
+    // Read-only account: the GET_LOCK variant is rejected too.
+    const lock = await ro.callTool('execute_sql', { sql: "SELECT 1 # '\n, GET_LOCK(0x706f63, 0) AS l -- '" });
+    expect(errorText(lock)).toContain('COMMENTS_NOT_ALLOWED');
+    expect(await itemCount()).toBe(before);
+    expect(await item(4)).toBeDefined();
+    expect((await item(5))!.qty).toBe(qty5);
+    expect(rw.stderr()).not.toContain('DELETE FROM items');
+  });
+
+  it('R2-P2: the # LIMIT row-cap bypasses are rejected; the uncommented query is capped', async () => {
+    for (const sql of [
+      'SELECT a.id, b.id AS b FROM items a JOIN items b WHERE b.id <= 200 # LIMIT 1',
+      'SELECT a.id, b.id AS b FROM items a JOIN items b WHERE b.id <= 200 LIMIT 0 # x\n, 200000',
+      // sql_mode-dependent variants (NO_BACKSLASH_ESCAPES / ANSI_QUOTES servers).
+      "SELECT 'x\\', a.id, b.id AS b FROM items a JOIN items b WHERE b.id <= 200 -- ' LIMIT 1",
+      'SELECT "x\\", a.id, b.id AS b FROM items a JOIN items b WHERE b.id <= 200 -- " LIMIT 1',
+    ]) {
+      const r = await ro.callTool('execute_sql', { sql });
+      expect(r.isError, sql).toBe(true);
+      expect(errorText(r), sql).toContain('COMMENTS_NOT_ALLOWED');
+    }
+    const [s] = statements(await ro.callTool('execute_sql', { sql: 'SELECT a.id, b.id AS b FROM items a JOIN items b WHERE b.id <= 200' }));
+    expect(s.rows).toHaveLength(500);
+    expect(s.truncated).toBe(true);
+    // A literal # still works when written as the error message suggests.
+    const [h] = statements(await ro.callTool('execute_sql', { sql: "SELECT CONCAT('color ', CHAR(35 USING utf8mb4), 'fff') AS c, CONCAT('a', '-', '-', 'b') AS d" }));
+    expect(h.rows[0].d).toBe('a--b');
+    expect(h.rows[0].c).toBe('color #fff');
+  });
+
+  describe('privilege check at startup (plan Q4)', () => {
+    it('the read-only account passes the check and starts', () => {
+      expect(ro.stderr()).toContain('privilege check passed');
+      expect(ro.stderr()).toContain('grant_check=refuse');
+    });
+
+    it('refuse (default): the RW account exits 2, listing its privileges, without the password', async () => {
+      const r = await startupExit(envFor(info!.rw));
+      expect(r.code).toBe(2);
+      expect(r.stderr).toContain(`ALL PRIVILEGES ON \`${info!.database}\`.*`);
+      expect(r.stderr).toContain('DB_MCP_GRANT_CHECK=refuse');
+      expect(r.stderr).not.toContain('starting DBHub');
+      expect(r.stderr).not.toContain(info!.rw.password);
+    });
+
+    it('warn: the RW account starts, with one warning on stderr', () => {
+      const log = rw.stderr();
+      expect(log).toContain(`ALL PRIVILEGES ON \`${info!.database}\`.*`);
+      expect(log).toContain('Starting anyway because DB_MCP_GRANT_CHECK=warn');
+      expect(log.match(/privileges beyond read-only/g)).toHaveLength(1);
+      expect(log).toContain('starting DBHub');
+    });
+
+    it('refuse: a column-level UPDATE grant is enough to be refused', async () => {
+      const r = await startupExit(envFor(info!.colUpdate));
+      expect(r.code).toBe(2);
+      expect(r.stderr).toContain(`UPDATE ON \`${info!.database}\`.\`items\``);
+    });
+
+    it('refuse: privileges that come from a role can not be verified, so the account is refused', async () => {
+      const r = await startupExit(envFor(info!.roleOnly));
+      expect(r.code).toBe(2);
+      expect(r.stderr).toMatch(/could not be fully verified: role grant \(`dbmcp_reader`@`%`\)/);
+    });
   });
 
   it('P3a: DESC/DESCRIBE ANALYZE <write> passes DBHub\'s classifier but is refused by the read-only transaction', async () => {
