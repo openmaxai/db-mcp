@@ -1,6 +1,6 @@
 {
   "name": "@openmaxai/db-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Read-only stdio MCP server for MySQL: wraps a pinned DBHub with fixed guardrails (read-only, 500 rows, 30 s query timeout).",
   "repository": {
     "type": "git",

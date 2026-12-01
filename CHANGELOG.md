@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.1 (unreleased)
+
+Fixes from the INT acceptance of the OpenMax database connector (OPENM-1444).
+
+- **Dates and times no longer shift with the agent machine's time zone (QA #6).** The generated DBHub source sets the MySQL driver's `timezone` to `Z`. Up to 0.1.0 mysql2 read zone-less `DATETIME` / `DATE` values in the agent machine's local zone and DBHub printed them as UTC, so on a +08:00 machine a `DATETIME` `21:23` came back as `13:23:00.000Z` and a `DATE` as the previous day. They now come back with the stored digits (`2026-12-01T21:23:00.000Z`; the `Z` is cosmetic). The session `time_zone` is deliberately left at the server default, so `TIMESTAMP` values show the server-default-zone digits (true UTC only on a UTC server) and `NOW()` keeps its meaning. README: "Dates and times".
+- **Degraded mode instead of exit 2 (QA #10).** On a configuration error (invalid or missing environment, an IP `DB_HOST` under `verify-full`, `DB_SSLMODE=require`, ...), a refused `DB_HOST` (private, loopback, link-local, CGNAT, cloud-metadata, local names) or an unresolvable one, and under `DB_MCP_GRANT_CHECK=refuse` a refused or failed privilege check (write-capable or unverifiable account, wrong password, TLS verification failure, unreachable server), db-mcp no longer exits with code 2, which left the agent with "no such tool". It serves a minimal MCP server that lists the same `execute_sql` and `search_objects` tools (DBHub's definitions, verbatim) and answers every call with a `CONFIG_ERROR` tool error saying what is wrong and how to fix it; the error is still logged to stderr. No database connection is made, DBHub is not started, the password never appears in the message, and the process exits with code 2 when the client closes stdin. README: "Configuration errors (degraded mode)"; SECURITY.md: "Degraded mode".
+- **The DBHub source id is `DB_HOST` instead of `default`**, so DBHub's messages (for example the `source_id` of a connection error) name the database host. Tool names are unchanged (DBHub only suffixes them with several sources).
+- README: a bare `SELECT SLEEP(n)` interrupted by the 30 s limit returns `1` (MySQL behaviour); other slow queries return a timeout error.
+- Tests: generated-config unit tests (timezone, source id), degraded-mode unit tests for each error class, an integration test of `DATETIME` / `DATE` / `TIMESTAMP` round-trips with the server run under `TZ=Asia/Shanghai` and `TZ=America/Los_Angeles`, integration tests that misconfigured servers list the tools and return `CONFIG_ERROR`, and a degraded-mode check in the packed-artifact smoke on the minimum Node.js.
+
 ## 0.1.0 (unreleased)
 
 First version.

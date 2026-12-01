@@ -1,5 +1,5 @@
 /** Keep in sync with package.json (a unit test enforces it). */
-export const VERSION = '0.1.0';
+export const VERSION = '0.1.1';
 
 /** DBHub (Node's built-in node:sqlite) needs at least this Node.js version. */
 export const MIN_NODE = '22.5.0';
