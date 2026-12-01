@@ -45,8 +45,9 @@ export type GrantCheckMode = (typeof GRANT_CHECK_MODES)[number];
  * Default `warn`, by owner decision: an account that can write may connect,
  * and db-mcp still only offers reads (DBHub readonly, comment ban, row cap,
  * timeouts). Without a read-only account those layers are best effort, not a
- * hard boundary, so the account is reported once on stderr. `refuse` (exit 2)
- * is the opt-in for strict deployments.
+ * hard boundary, so the account is reported once on stderr. `refuse` (DBHub
+ * is not started; degraded mode serves the reason as CONFIG_ERROR) is the
+ * opt-in for strict deployments.
  */
 export const DEFAULT_GRANT_CHECK: GrantCheckMode = 'warn';
 

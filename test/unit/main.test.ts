@@ -1,8 +1,10 @@
 import { readFileSync } from 'node:fs';
+import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CONFIG_ERROR_CODE, TOOLS } from '../../src/degraded.js';
 import type { LookupFn } from '../../src/host-guard.js';
 import { loadConfig } from '../../src/config.js';
-import { main, resolveConnectHost } from '../../src/main.js';
+import { CONFIG_ERROR_EXIT, main, resolveConnectHost, type MainOptions } from '../../src/main.js';
 import { writeConfig } from '../../src/launcher.js';
 import { clearSecrets } from '../../src/redact.js';
 
@@ -26,48 +28,127 @@ const dns: LookupFn = async (host) => {
   throw Object.assign(new Error('nope'), { code: 'ENOTFOUND' });
 };
 
-describe('main (startup failures)', () => {
-  it('exits 2 on invalid config and never prints the password', async () => {
-    const code = await main({
+const REQUESTS = [
+  { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } } },
+  { jsonrpc: '2.0', method: 'notifications/initialized' },
+  { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+  { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'execute_sql', arguments: { sql: 'SELECT 1' } } },
+  { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'search_objects', arguments: { object_type: 'table' } } },
+];
+
+/**
+ * Run main() as an MCP client would: send initialize, tools/list and two tool
+ * calls, close stdin, and return the exit code and the parsed replies by id.
+ */
+async function runDegraded(opts: MainOptions): Promise<{ code: number; replies: Map<number, any>; stdout: string }> {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  let out = '';
+  stdout.setEncoding('utf8');
+  stdout.on('data', (d: string) => (out += d));
+  stdin.end(REQUESTS.map((r) => `${JSON.stringify(r)}\n`).join(''));
+  const code = await main({ ...opts, stdin, stdout });
+  const replies = new Map<number, any>();
+  for (const line of out.split('\n').filter(Boolean)) {
+    const m = JSON.parse(line);
+    replies.set(m.id, m);
+  }
+  return { code, replies, stdout: out };
+}
+
+/** The CONFIG_ERROR text of a degraded tools/call reply (asserting its shape). */
+function configError(reply: any): string {
+  expect(reply.result.isError).toBe(true);
+  const body = JSON.parse(reply.result.content[0].text);
+  expect(body).toMatchObject({ success: false, code: CONFIG_ERROR_CODE });
+  return body.error as string;
+}
+
+/** Degraded mode served the handshake, the two tools and CONFIG_ERROR for both calls; returns the error text. */
+function expectDegraded(r: { code: number; replies: Map<number, any> }): string {
+  expect(r.code).toBe(CONFIG_ERROR_EXIT);
+  expect(r.replies.get(1).result.capabilities.tools).toBeTruthy();
+  expect(r.replies.get(2).result.tools.map((t: { name: string }) => t.name)).toEqual(['execute_sql', 'search_objects']);
+  expect(r.replies.get(2).result.tools).toEqual(TOOLS);
+  const text = configError(r.replies.get(3));
+  expect(configError(r.replies.get(4))).toBe(text);
+  expect(text).toMatch(/restart the agent session/);
+  return text;
+}
+
+describe('main (startup failures serve degraded mode)', () => {
+  it('invalid config: CONFIG_ERROR with every problem, the password never printed or served', async () => {
+    const r = await runDegraded({
       env: { DB_HOST: 'db.example.com', DB_PASSWORD: PASSWORD, DB_PORT: PASSWORD, DB_SSLMODE: PASSWORD.toUpperCase(), DB_TYPE: PASSWORD },
       lookup: dns,
     });
-    expect(code).toBe(2);
-    const log = stderr.join('');
-    expect(log).toContain('Invalid db-mcp configuration');
-    expect(log).toContain('DB_NAME is required');
-    expect(log).toContain('DB_PORT must be an integer');
-    expect(log).not.toContain(PASSWORD);
-    expect(log.toLowerCase()).not.toContain('p@ss');
-    expect(log).toContain('(hidden: same as DB_PASSWORD)');
+    const text = expectDegraded(r);
+    for (const out of [stderr.join(''), text, r.stdout]) {
+      expect(out).toContain('Invalid db-mcp configuration');
+      expect(out).toContain('DB_NAME is required');
+      expect(out).toContain('DB_PORT must be an integer');
+      expect(out).not.toContain(PASSWORD);
+      expect(out.toLowerCase()).not.toContain('p@ss');
+      expect(out).toContain('(hidden: same as DB_PASSWORD)');
+    }
+    expect(stderr.join('')).toContain('degraded mode');
   });
 
-  it('exits 2 when the host resolves to a private address, without printing credentials', async () => {
-    const code = await main({
-      env: { DB_HOST: 'internal.example.com', DB_NAME: 'shop', DB_USER: 'ro', DB_PASSWORD: PASSWORD },
-      lookup: dns,
-    });
-    expect(code).toBe(2);
-    const log = stderr.join('');
-    expect(log).toMatch(/resolves to 10\.0\.0\.7, a private network/);
-    expect(log).not.toContain(PASSWORD);
+  it('an IP DB_HOST under verify-full: CONFIG_ERROR says to use the host name on the certificate; no DNS lookup', async () => {
+    const lookup = vi.fn(dns);
+    const r = await runDegraded({ env: { DB_HOST: '93.184.216.34', DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: PASSWORD }, lookup });
+    const text = expectDegraded(r);
+    expect(text).toMatch(/DB_HOST must be a host name when DB_SSLMODE=verify-full/);
+    expect(text).toMatch(/the one in the server certificate/);
+    expect(lookup).not.toHaveBeenCalled();
   });
 
-  it('exits 2 for loopback and metadata literals', async () => {
-    for (const host of ['127.0.0.1', '169.254.169.254', 'localhost']) {
+  it('a bad environment value (DB_MCP_GRANT_CHECK) is a CONFIG_ERROR', async () => {
+    const r = await runDegraded({ env: { DB_HOST: 'db.example.com', DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: PASSWORD, DB_MCP_GRANT_CHECK: 'maybe' }, lookup: dns });
+    expect(expectDegraded(r)).toMatch(/DB_MCP_GRANT_CHECK must be one of refuse \| warn/);
+  });
+
+  it('a host resolving to a private address: CONFIG_ERROR names it; no privilege check, no DBHub', async () => {
+    const fetchGrants = vi.fn();
+    const r = await runDegraded({ env: { DB_HOST: 'internal.example.com', DB_NAME: 'shop', DB_USER: 'ro', DB_PASSWORD: PASSWORD }, lookup: dns, fetchGrants });
+    const text = expectDegraded(r);
+    expect(text).toMatch(/resolves to 10\.0\.0\.7, a private network/);
+    expect(text).toMatch(/Only public database addresses are allowed/);
+    expect(stderr.join('')).toMatch(/resolves to 10\.0\.0\.7, a private network/);
+    expect(stderr.join('')).not.toContain(PASSWORD);
+    expect(text).not.toContain(PASSWORD);
+    expect(fetchGrants).not.toHaveBeenCalled();
+    expect(stderr.join('')).not.toContain('starting DBHub');
+  });
+
+  it('loopback, metadata and local names: CONFIG_ERROR, nothing connects', async () => {
+    for (const [host, re] of [
+      ['127.0.0.1', /loopback/],
+      ['169.254.169.254', /metadata/],
+      ['localhost', /local \/ internal name/],
+    ] as const) {
       stderr = [];
+      const fetchGrants = vi.fn();
       // disable: an IP DB_HOST under verify-full would already be a config error.
-      const code = await main({ env: { DB_HOST: host, DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: PASSWORD, DB_SSLMODE: 'disable' }, lookup: dns });
-      expect(code, host).toBe(2);
-      expect(stderr.join('')).toMatch(/loopback|metadata|local \/ internal name/);
+      const r = await runDegraded({ env: { DB_HOST: host, DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: PASSWORD, DB_SSLMODE: 'disable' }, lookup: dns, fetchGrants });
+      expect(expectDegraded(r), host).toMatch(re);
+      expect(stderr.join('')).toMatch(re);
       expect(stderr.join('')).not.toContain(PASSWORD);
+      expect(fetchGrants).not.toHaveBeenCalled();
     }
   });
 
-  it('exits 2 when the host cannot be resolved', async () => {
-    const code = await main({ env: { DB_HOST: 'nx.example.com', DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: PASSWORD }, lookup: dns });
-    expect(code).toBe(2);
+  it('an unresolvable host: CONFIG_ERROR says it could not be resolved', async () => {
+    const r = await runDegraded({ env: { DB_HOST: 'nx.example.com', DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: PASSWORD }, lookup: dns });
+    expect(expectDegraded(r)).toMatch(/could not be resolved \(ENOTFOUND\)/);
     expect(stderr.join('')).toMatch(/could not be resolved \(ENOTFOUND\)/);
+  });
+
+  it('exits with CONFIG_ERROR_EXIT (2) once the client closes stdin, even without any request', async () => {
+    const stdin = new PassThrough();
+    stdin.end();
+    const code = await main({ env: { DB_HOST: 'nx.example.com', DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: PASSWORD }, lookup: dns, stdin, stdout: new PassThrough() });
+    expect(code).toBe(2);
   });
 });
 
@@ -121,10 +202,10 @@ describe('DNS pinning (rebinding)', () => {
     expect(lookup.calls).toBe(0);
   });
 
-  it('require (TLS without certificate verification) is refused at startup (exit 2), before any DNS lookup', async () => {
+  it('require (TLS without certificate verification) is refused at startup (CONFIG_ERROR), before any DNS lookup', async () => {
     const lookup = rebinding([{ address: '1.1.1.1', family: 4 }]);
-    const code = await main({ env: { ...env, DB_SSLMODE: 'require' }, lookup });
-    expect(code).toBe(2);
+    const r = await runDegraded({ env: { ...env, DB_SSLMODE: 'require' }, lookup });
+    expect(expectDegraded(r)).toMatch(/DB_SSLMODE=require \(encrypted, certificate not verified\) is not supported/);
     expect(stderr.join('')).toMatch(/DB_SSLMODE=require \(encrypted, certificate not verified\) is not supported/);
     expect(lookup.calls).toBe(0);
   });
@@ -136,9 +217,9 @@ describe('privilege check at startup', () => {
 
   const refuse = { ...env, DB_MCP_GRANT_CHECK: 'refuse' };
 
-  it('refuse (opt-in): a write-capable account exits 2 before DBHub starts; the password is never printed', async () => {
+  it('refuse (opt-in): a write-capable account gets CONFIG_ERROR with the refusal reason; DBHub never starts; no password', async () => {
     let seenHost = '';
-    const code = await main({
+    const r = await runDegraded({
       env: refuse,
       lookup: publicDns,
       fetchGrants: async (_cfg, host) => {
@@ -146,8 +227,11 @@ describe('privilege check at startup', () => {
         return { grants: ['GRANT USAGE ON *.* TO `u`@`%`', 'GRANT ALL PRIVILEGES ON `shop`.* TO `u`@`%`'], mandatoryRoles: '' };
       },
     });
-    expect(code).toBe(2);
+    const text = expectDegraded(r);
     expect(seenHost).toBe('1.1.1.1');
+    expect(text).toContain('ALL PRIVILEGES ON `shop`.*');
+    expect(text).toContain('DB_MCP_GRANT_CHECK=refuse');
+    expect(text).not.toContain(PASSWORD);
     const log = stderr.join('');
     expect(log).toContain('ALL PRIVILEGES ON `shop`.*');
     expect(log).toContain('refuses to start');
@@ -155,15 +239,19 @@ describe('privilege check at startup', () => {
     expect(log).not.toContain(PASSWORD);
   });
 
-  it('refuse: a connection error during the check exits 2; a password echoed in the driver error is redacted', async () => {
-    const code = await main({
+  it('refuse: a connection error during the check is a CONFIG_ERROR; a password echoed in the driver error is redacted everywhere', async () => {
+    const r = await runDegraded({
       env: refuse,
       lookup: publicDns,
       fetchGrants: async () => {
         throw Object.assign(new Error(`boom ${PASSWORD}`), { code: 'ECONNREFUSED' });
       },
     });
-    expect(code).toBe(2);
+    const text = expectDegraded(r);
+    expect(text).toMatch(/Could not check the database account's privileges \(ECONNREFUSED/);
+    expect(text).not.toContain(PASSWORD);
+    expect(r.stdout).not.toContain(PASSWORD);
+    expect(r.stdout).not.toContain(encodeURIComponent(PASSWORD));
     const log = stderr.join('');
     expect(log).toMatch(/Could not check the database account's privileges \(ECONNREFUSED/);
     expect(log).not.toContain(PASSWORD);

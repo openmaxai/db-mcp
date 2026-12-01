@@ -14,7 +14,10 @@
 // sends `initialize` + `tools/list` over stdin, and asserts both
 // JSON-RPC responses arrive and are well-formed (initialize: jsonrpc 2.0,
 // dated protocolVersion, serverInfo name/version, tools capability;
-// tools/list: exactly execute_sql + search_objects). Uses only Node built-ins.
+// tools/list: exactly execute_sql + search_objects). Finally starts the bin
+// misconfigured (a private DB_HOST) and checks degraded mode: it must answer
+// initialize and tools/list with the same tool definitions DBHub listed, and
+// return a CONFIG_ERROR tool result on tools/call. Uses only Node built-ins.
 import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -130,8 +133,8 @@ child.stdout.on('data', (chunk) => {
       console.log(`tools/list ok: ${tools.join(', ')}`);
       pending.delete(2);
       clearTimeout(timer);
-      console.log(`smoke OK on node ${process.version}`);
       child.kill('SIGTERM');
+      degradedSmoke(msg.result.tools);
     }
   }
 });
@@ -146,3 +149,67 @@ send({
     clientInfo: { name: 'smoke', version: '0.0.0' },
   },
 });
+
+/**
+ * Degraded mode: a misconfigured server (private DB_HOST) must still list the
+ * same tools as DBHub and answer tools/call with CONFIG_ERROR, without ever
+ * trying the address. stdin is then closed: it must exit with code 2.
+ */
+function degradedSmoke(dbhubTools) {
+  const bad = spawn(process.execPath, [bin], {
+    env: { ...inherited, DB_HOST: '10.0.0.7', DB_SSLMODE: 'disable', DB_NAME: 'smoke', DB_USER: 'smoke', DB_PASSWORD: 'dummy-secret' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let out = '';
+  let err = '';
+  const t = setTimeout(() => fail(`degraded: timed out\nstderr: ${err}`), 30_000);
+  bad.stdout.setEncoding('utf8');
+  bad.stdout.on('data', (d) => (out += d));
+  bad.stderr.setEncoding('utf8');
+  bad.stderr.on('data', (d) => (err += d));
+  bad.stdin.on('error', () => {});
+  bad.stdin.end(
+    [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '0.0.0' } } },
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'execute_sql', arguments: { sql: 'SELECT 1' } } },
+    ]
+      .map((m) => `${JSON.stringify(m)}\n`)
+      .join(''),
+  );
+  bad.on('close', (code) => {
+    clearTimeout(t);
+    const replies = new Map();
+    for (const line of out.split('\n').filter((l) => l.trim())) {
+      try {
+        const m = JSON.parse(line);
+        replies.set(m.id, m);
+      } catch {
+        fail(`degraded: non-JSON on stdout: ${line.slice(0, 200)}`);
+        return;
+      }
+    }
+    const init = replies.get(1)?.result;
+    if (!init?.capabilities?.tools || init.protocolVersion !== '2025-06-18') { fail(`degraded: bad initialize: ${JSON.stringify(replies.get(1))}`); return; }
+    const tools = replies.get(2)?.result?.tools;
+    if (JSON.stringify(tools) !== JSON.stringify(dbhubTools)) {
+      fail(`degraded: tools/list differs from DBHub's:\n${JSON.stringify(tools)}\n${JSON.stringify(dbhubTools)}`); return;
+    }
+    const call = replies.get(3)?.result;
+    let body;
+    try {
+      body = JSON.parse(call?.content?.[0]?.text ?? '');
+    } catch {
+      body = undefined;
+    }
+    if (call?.isError !== true || body?.code !== 'CONFIG_ERROR' || !/private network/.test(body?.error ?? '')) {
+      fail(`degraded: tools/call did not return CONFIG_ERROR: ${JSON.stringify(replies.get(3))}`); return;
+    }
+    if (out.includes('dummy-secret') || err.includes('dummy-secret')) { fail('degraded: the password was printed'); return; }
+    if (/starting DBHub|account's privileges/.test(err)) { fail(`degraded: db-mcp went past the host check:\n${err}`); return; }
+    if (code !== 2) { fail(`degraded: exit code ${code}, want 2 after stdin closed`); return; }
+    console.log(`degraded mode ok: tools/list matches DBHub, tools/call -> CONFIG_ERROR, exit ${code}`);
+    console.log(`smoke OK on node ${process.version}`);
+  });
+}

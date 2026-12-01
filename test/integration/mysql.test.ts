@@ -5,7 +5,7 @@
 import net from 'node:net';
 import mysql from 'mysql2/promise';
 import { afterAll, afterEach, beforeAll, describe, expect, inject, it } from 'vitest';
-import { bin, errorText, startServer, startupExit, statements, type Server } from './helpers.js';
+import { bin, degradedError, errorText, startServer, startupExit, statements, type Server } from './helpers.js';
 
 const info = inject('mysql');
 const enabled = process.env.DB_MCP_IT === '1' && info !== null;
@@ -91,6 +91,86 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
     ]);
   });
 
+  describe('QA #6: DATETIME / DATE / TIMESTAMP round-trip with the db-mcp process in another time zone', () => {
+    // Stored values. TIMESTAMP is written as a UTC instant (session time_zone +00:00).
+    const DATETIME = '2026-12-01 21:23:00';
+    const DATETIME3 = '2026-12-01 21:23:00.123';
+    const DATE = '2026-12-01';
+    const TIMESTAMP_UTC = '2026-12-01 13:23:00';
+
+    beforeAll(async () => {
+      const c = await mysql.createConnection({ host: info!.host, port: info!.port, user: info!.root.user, password: info!.root.password });
+      try {
+        await c.query(`DROP TABLE IF EXISTS \`${info!.database}\`.times`);
+        await c.query(`CREATE TABLE \`${info!.database}\`.times (id INT PRIMARY KEY, dt DATETIME, dt3 DATETIME(3), d DATE, ts TIMESTAMP NULL)`);
+        await c.query("SET time_zone = '+00:00'");
+        await c.query(`INSERT INTO \`${info!.database}\`.times VALUES (1, ?, ?, ?, ?)`, [DATETIME, DATETIME3, DATE, TIMESTAMP_UTC]);
+      } finally {
+        await c.end();
+      }
+    });
+    afterAll(async () => {
+      const c = await mysql.createConnection({ host: info!.host, port: info!.port, user: info!.root.user, password: info!.root.password });
+      try {
+        await c.query(`DROP TABLE IF EXISTS \`${info!.database}\`.times`);
+      } finally {
+        await c.end();
+      }
+    });
+
+    /** What a MySQL client with the server's default time_zone shows for the TIMESTAMP column, and that time_zone. */
+    async function serverView(): Promise<{ ts: string; tz: string; utc: boolean }> {
+      const c = await mysql.createConnection({ host: info!.host, port: info!.port, user: info!.root.user, password: info!.root.password, dateStrings: true });
+      try {
+        const [rows] = await c.query(
+          `SELECT ts, @@session.time_zone AS tz, TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW()) = 0 AS utc FROM \`${info!.database}\`.times WHERE id = 1`,
+        );
+        const r = (rows as { ts: string; tz: string; utc: number | string }[])[0];
+        return { ts: r.ts, tz: r.tz, utc: Number(r.utc) === 1 };
+      } finally {
+        await c.end();
+      }
+    }
+
+    it.each(['Asia/Shanghai', 'America/Los_Angeles'])('TZ=%s: DATETIME and DATE keep their stored digits; TIMESTAMP shows the server-time-zone digits', async (tz) => {
+      const s = await startServer(envFor(info!.ro, { TZ: tz }));
+      try {
+        const [st] = statements(await s.callTool('execute_sql', { sql: 'SELECT dt, dt3, d, ts, @@session.time_zone AS tz FROM times WHERE id = 1' }));
+        const row = st.rows[0];
+        // The stored wall-clock digits; the trailing Z is cosmetic (README: "Dates and times").
+        expect(row.dt).toBe('2026-12-01T21:23:00.000Z');
+        expect(row.dt3).toBe('2026-12-01T21:23:00.123Z');
+        // The same calendar day, not the previous one.
+        expect(row.d).toBe('2026-12-01T00:00:00.000Z');
+        // db-mcp does not force a session time_zone: DBHub's session uses the server default.
+        const server = await serverView();
+        expect(row.tz).toBe(server.tz);
+        // TIMESTAMP: the server converts it to the session time_zone; db-mcp shows those digits
+        // (what a MySQL client with the server default shows). It is the UTC instant only when
+        // the server's time_zone is UTC, as in this test server.
+        expect(row.ts).toBe(`${server.ts.replace(' ', 'T')}.000Z`);
+        if (server.utc) expect(row.ts).toBe('2026-12-01T13:23:00.000Z');
+      } finally {
+        await s.close();
+      }
+    });
+  });
+
+  it('Extra-a: DBHub names the source after DB_HOST in its errors, not "default"; tool names are unchanged', async () => {
+    const env = envFor(info!.ro, { DB_PORT: '1' });
+    const down = await startServer(env);
+    try {
+      expect((await down.listTools()).map((t) => t.name).sort()).toEqual(['execute_sql', 'search_objects']);
+      const r = await down.callTool('execute_sql', { sql: 'SELECT 1' });
+      expect(r.isError).toBe(true);
+      expect(r.body.source_id ?? r.body.details?.source_id).toBe(env.DB_HOST);
+      expect(errorText(r)).toContain(env.DB_HOST);
+      expect(errorText(r)).not.toMatch(/'default'|"default"/);
+    } finally {
+      await down.close();
+    }
+  });
+
   it('③ writes and DDL are rejected even for a read-write account', async () => {
     const before = await itemCount();
     const attempts = [
@@ -146,14 +226,15 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
     if (!r.isError) expect(Number(statements(r)[0].rows[0].s)).toBe(1);
   }, 60_000);
 
-  it('⑥ wrong password and unreachable address: readable tool errors by default (warn), exit 2 under refuse', async () => {
+  it('⑥ wrong password and unreachable address: readable tool errors by default (warn), CONFIG_ERROR under refuse', async () => {
     const wrong = envFor({ user: info!.ro.user, password: 'definitely-wrong' });
     const r1 = await startupExit({ ...wrong, DB_MCP_GRANT_CHECK: 'refuse' });
-    expect(r1.code).toBe(2);
+    expect(degradedError(r1)).toMatch(/Could not check the database account's privileges \(ER_ACCESS_DENIED_ERROR/);
     expect(r1.stderr).toMatch(/Could not check the database account's privileges \(ER_ACCESS_DENIED_ERROR/);
     expect(r1.stderr).not.toContain('definitely-wrong');
+    expect(r1.stdout).not.toContain('definitely-wrong');
     const r2 = await startupExit({ ...envFor(info!.ro), DB_PORT: '1', DB_MCP_GRANT_CHECK: 'refuse' });
-    expect(r2.code).toBe(2);
+    expect(degradedError(r2)).toMatch(/Could not check the database account's privileges \(ECONNREFUSED/);
     expect(r2.stderr).toMatch(/Could not check the database account's privileges \(ECONNREFUSED/);
 
     const bad = await startServer(wrong);
@@ -196,9 +277,13 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
     }
   });
 
-  it('the published bin refuses a loopback DB_HOST', async () => {
-    await expect(startServer(envFor(info!.ro, { DB_HOST: '127.0.0.1', DB_SSLMODE: 'disable' }), bin)).rejects.toThrow(/loopback/);
-    await expect(startServer(envFor(info!.ro, { DB_HOST: 'localhost' }), bin)).rejects.toThrow(/local \/ internal name/);
+  it('the published bin refuses a loopback DB_HOST: degraded mode lists the tools and answers CONFIG_ERROR', async () => {
+    const r = await startupExit(envFor(info!.ro, { DB_HOST: '127.0.0.1', DB_SSLMODE: 'disable' }), 30_000, bin);
+    expect(degradedError(r)).toMatch(/DB_HOST=127\.0\.0\.1 is a loopback address/);
+    expect(r.stderr).toMatch(/loopback/);
+    expect(r.stderr).not.toMatch(/privilege check|account's privileges|starting DBHub/);
+    const local = await startupExit(envFor(info!.ro, { DB_HOST: 'localhost' }), 30_000, bin);
+    expect(degradedError(local)).toMatch(/DB_HOST=localhost is a local \/ internal name/);
   });
 
   it('P2: the row cap can not be bypassed with an executable comment (PoC: LIMIT 0 /*!, 200000 */)', async () => {
@@ -266,9 +351,12 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
       expect(ro.stderr()).not.toContain('Starting anyway');
     });
 
-    it('refuse (opt-in): the RW account exits 2, listing its privileges, without the password', async () => {
+    it('refuse (opt-in): the RW account gets CONFIG_ERROR listing its privileges (exit 2 when stdin closes), without the password', async () => {
       const r = await startupExit(envFor(info!.rw, { DB_MCP_GRANT_CHECK: 'refuse' }));
-      expect(r.code).toBe(2);
+      const text = degradedError(r);
+      expect(text).toContain(`ALL PRIVILEGES ON \`${info!.database}\`.*`);
+      expect(text).toContain('DB_MCP_GRANT_CHECK=refuse');
+      expect(r.stdout).not.toContain(info!.rw.password);
       expect(r.stderr).toContain(`ALL PRIVILEGES ON \`${info!.database}\`.*`);
       expect(r.stderr).toContain('DB_MCP_GRANT_CHECK=refuse');
       expect(r.stderr).not.toContain('starting DBHub');
@@ -314,13 +402,13 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
 
     it('refuse: a column-level UPDATE grant is enough to be refused', async () => {
       const r = await startupExit(envFor(info!.colUpdate, { DB_MCP_GRANT_CHECK: 'refuse' }));
-      expect(r.code).toBe(2);
+      expect(degradedError(r)).toContain(`UPDATE ON \`${info!.database}\`.\`items\``);
       expect(r.stderr).toContain(`UPDATE ON \`${info!.database}\`.\`items\``);
     });
 
     it('refuse: privileges that come from a role can not be verified, so the account is refused', async () => {
       const r = await startupExit(envFor(info!.roleOnly, { DB_MCP_GRANT_CHECK: 'refuse' }));
-      expect(r.code).toBe(2);
+      expect(degradedError(r)).toMatch(/could not be fully verified: role grant/);
       expect(r.stderr).toMatch(/could not be fully verified: role grant \(`dbmcp_reader`@`%`\)/);
     });
 
@@ -369,7 +457,7 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
 
         const r = await startupExit(envFor(info!.ro, { DB_MCP_GRANT_CHECK: 'refuse' }));
         expect(r.started).toBe(false);
-        expect(r.code).toBe(2);
+        expect(degradedError(r)).toMatch(/the server sets mandatory_roles \(dbmcp_writer\)/);
         expect(r.stderr).toMatch(/could not be fully verified: role grant \(`dbmcp_writer`@`%`\)/);
         expect(r.stderr).toMatch(/the server sets mandatory_roles \(dbmcp_writer\)/);
         expect(r.stderr).not.toContain('starting DBHub');
@@ -427,9 +515,28 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
     });
   });
 
-  it('the published bin refuses DB_SSLMODE=require (no unverified TLS) and an IP DB_HOST under verify-full', async () => {
-    await expect(startServer(envFor(info!.ro, { DB_HOST: 'db.example.com', DB_SSLMODE: 'require' }), bin)).rejects.toThrow(/DB_SSLMODE=require .* is not supported/);
-    await expect(startServer(envFor(info!.ro, { DB_HOST: '1.1.1.1', DB_SSLMODE: 'verify-full' }), bin)).rejects.toThrow(/DB_HOST must be a host name when DB_SSLMODE=verify-full/);
+  it('the published bin refuses DB_SSLMODE=require (no unverified TLS) and an IP DB_HOST under verify-full, with CONFIG_ERROR', async () => {
+    const req = await startupExit(envFor(info!.ro, { DB_HOST: 'db.example.com', DB_SSLMODE: 'require' }), 30_000, bin);
+    expect(degradedError(req)).toMatch(/DB_SSLMODE=require .* is not supported/);
+    const ip = await startupExit(envFor(info!.ro, { DB_HOST: '1.1.1.1', DB_SSLMODE: 'verify-full' }), 30_000, bin);
+    expect(degradedError(ip)).toMatch(/DB_HOST must be a host name when DB_SSLMODE=verify-full.*the one in the server certificate/s);
+    expect(ip.stderr).toMatch(/DB_HOST must be a host name when DB_SSLMODE=verify-full/);
+  });
+
+  it('degraded mode lists exactly the tools (names, schemas, annotations) DBHub lists, and never connects', async () => {
+    const live = await ro.listTools();
+    const bad = await startServer(envFor(info!.ro, { DB_HOST: '10.1.2.3', DB_SSLMODE: 'disable' }), bin);
+    try {
+      expect(await bad.listTools()).toEqual(live);
+      const r = await bad.callTool('search_objects', { object_type: 'table' });
+      expect(r.isError).toBe(true);
+      expect(r.body).toMatchObject({ success: false, code: 'CONFIG_ERROR' });
+      expect(r.body.error).toMatch(/DB_HOST=10\.1\.2\.3 is a private network \(RFC 1918\) address/);
+      expect(r.body.error).toMatch(/restart the agent session/);
+      expect(bad.stderr()).not.toMatch(/privilege check|account's privileges|starting DBHub/);
+    } finally {
+      await bad.close();
+    }
   });
 
   describe.skipIf(!info?.tls)('TLS certificate verification (test CA, server certificate for db.dbmcp.test)', () => {
@@ -446,7 +553,7 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
       expect(await tlsVersion(ro)).toMatch(/^TLSv1\.[23]$/);
     });
 
-    // Each case: the check connection is refused (exit 2 under refuse), and DBHub refuses it too
+    // Each case: the check connection is refused (CONFIG_ERROR under refuse), and DBHub refuses it too
     // (under the default warn the server starts, and the first tool call fails with the TLS error).
     const refused = [
       ['a certificate from another CA', { DB_SSL_CA: info?.tls?.wrongCa ?? '' }, /self-signed certificate in certificate chain/],
@@ -456,7 +563,7 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
 
     it.each(refused)('%s is refused by the check connection and by DBHub', async (_label, extra, why) => {
       const r = await startupExit(envFor(info!.ro, { ...extra, DB_MCP_GRANT_CHECK: 'refuse' }));
-      expect(r.code).toBe(2);
+      expect(degradedError(r)).toMatch(new RegExp(`HANDSHAKE_SSL_ERROR: .*${why.source}`));
       expect(r.stderr).toMatch(new RegExp(`Could not check the database account's privileges \\(HANDSHAKE_SSL_ERROR: .*${why.source}`));
       expect(r.stderr).not.toContain('starting DBHub');
 

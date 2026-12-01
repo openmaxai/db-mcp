@@ -292,6 +292,13 @@ export interface GrantCheckLog {
 const FIX_HINT =
   'Connect with an account that has only SELECT and SHOW VIEW on the database (README: "Create a read-only account")';
 
+export interface GrantCheckOutcome {
+  /** True if DBHub may start. */
+  start: boolean;
+  /** Under refuse, why the check refused (the text that was logged); undefined when start is true. */
+  refusal?: string;
+}
+
 /**
  * Run the check and log the outcome. Returns true if db-mcp may start.
  * Never logs the password (main() registers it with the redactor as well).
@@ -302,9 +309,19 @@ export async function runGrantCheck(
   log: GrantCheckLog,
   fetch: FetchGrants = fetchGrants,
 ): Promise<boolean> {
+  return (await checkGrants(cfg, connectHost, log, fetch)).start;
+}
+
+/** runGrantCheck, also returning the refusal reason (main() serves it in degraded mode). */
+export async function checkGrants(
+  cfg: Config,
+  connectHost: string,
+  log: GrantCheckLog,
+  fetch: FetchGrants = fetchGrants,
+): Promise<GrantCheckOutcome> {
   const refuse = cfg.grantCheck === 'refuse';
   const outcome = refuse
-    ? 'db-mcp refuses to start (DB_MCP_GRANT_CHECK=refuse).'
+    ? 'db-mcp refuses to start the database tools (DB_MCP_GRANT_CHECK=refuse).'
     : 'Starting anyway because DB_MCP_GRANT_CHECK=warn (the default): db-mcp still only runs read-only SQL, but without a read-only account ' +
       'only DBHub\'s classifier, its read-only transaction and db-mcp\'s comment ban stand between the agent and a write; they are best effort, not a guarantee.';
   const report = (m: string) => (refuse ? log.error(m) : log.warn(m));
@@ -315,18 +332,20 @@ export async function runGrantCheck(
   } catch (err) {
     const e = err as { code?: string; message?: string };
     const why = [e.code, e.message].filter(Boolean).join(': ') || String(err);
-    report(`Could not check the database account's privileges (${why}). ${outcome}`);
-    return !refuse;
+    const m = `Could not check the database account's privileges (${why}). ${outcome}`;
+    report(m);
+    return refuse ? { start: false, refusal: m } : { start: true };
   }
 
   const a = analyzeGrants(info.grants, info.mandatoryRoles);
   if (a.status === 'read-only') {
     log.info('privilege check passed: the account holds only read privileges (SELECT, SHOW VIEW, SHOW DATABASES, USAGE)');
-    return true;
+    return { start: true };
   }
   const parts: string[] = [];
   if (a.offending.length) parts.push(`The database account has privileges beyond read-only: ${a.offending.join(', ')}.`);
   if (a.unverifiable.length) parts.push(`The account's privileges could not be fully verified: ${a.unverifiable.join('; ')}.`);
-  report(`${parts.join(' ')} ${outcome} ${FIX_HINT}${refuse ? ', or set DB_MCP_GRANT_CHECK=warn to start anyway' : ', or set DB_MCP_GRANT_CHECK=refuse to refuse such accounts'}.`);
-  return !refuse;
+  const m = `${parts.join(' ')} ${outcome} ${FIX_HINT}${refuse ? ', or set DB_MCP_GRANT_CHECK=warn to start anyway' : ', or set DB_MCP_GRANT_CHECK=refuse to refuse such accounts'}.`;
+  report(m);
+  return refuse ? { start: false, refusal: m } : { start: true };
 }
