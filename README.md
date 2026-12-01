@@ -66,7 +66,7 @@ After adding the connection, ask the agent to list the tables once (`search_obje
 | `DB_MCP_LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, or `error` (stderr). |
 | `DB_MCP_GRANT_CHECK` | no | `warn` | What to do when the account can write or its privileges cannot be verified: `warn` (default: start, log a warning once) or `refuse` (do not start DBHub; every tool call returns `CONFIG_ERROR` with the reason; opt-in for strict deployments). See [Privilege check](#privilege-check). |
 
-The configuration is checked at startup. If something is missing or invalid, the server lists every problem it found on stderr and in every tool result (see below). The password is never printed, even when it was pasted into the wrong variable.
+The configuration is checked at startup. If something is missing or invalid, the server lists every problem it found on stderr and in every tool result (see below). The password is never printed, even when it was pasted into the wrong variable: on stderr an invalid value is echoed only masked (and a URL or anything containing `@` in `DB_HOST` is not echoed at all, since it may hold the password), and the text the agent receives echoes no values.
 
 ### Configuration errors (degraded mode)
 
@@ -80,13 +80,15 @@ When db-mcp can not start safely, it does not exit. It starts a minimal MCP serv
 }
 ```
 
-So the agent can tell the user what is wrong and how to fix it, instead of seeing "no such tool". The same text is logged to stderr, and the MCP `initialize` result carries it in `instructions`. This happens for:
+So the agent can tell the user what is wrong and how to fix it, instead of seeing "no such tool". The problem is also logged to stderr. The MCP `initialize` result carries one fixed sentence in `instructions` ("db-mcp could not start because of a configuration problem; every tool call returns the details as a CONFIG_ERROR tool error."), never the problem text: clients may treat `instructions` as system-level guidance. This happens for:
 
 - an invalid or incomplete environment (a missing `DB_NAME`, a bad `DB_PORT`, `DB_SSLMODE=require`, an IP-address `DB_HOST` under `verify-full`: "use the host name your provider gives you (the one in the server certificate)", ...);
 - a refused `DB_HOST`: a loopback, private, link-local, CGNAT or cloud-metadata address, a local / internal name, or a name that resolves to one ("private networks, loopback and cloud metadata endpoints are blocked"), or a name that can not be resolved (see [Host check](#host-check));
 - under the opt-in `DB_MCP_GRANT_CHECK=refuse`: a privilege check that refuses the account (it can write, or its privileges can not be verified) or that could not connect (wrong password, TLS certificate verification failed, unreachable), with the reason. Under the default `warn` these do not stop DBHub, as before.
 
-In degraded mode no database connection is made (after a configuration or host error none was made at all; after a refusal only the privilege check's own connection), DBHub is not started, and the tool arguments are not looked at. The message never contains the password. The server exits with code 2 when the client closes the connection. Fix the connection's settings and restart the agent session; db-mcp reads its configuration only at startup.
+After a refusal, the details the database server or the driver gave (the error message, the privileges or roles it listed) are **untrusted text**: a server, or anything on the network path before TLS is verified, can put any text into an error. db-mcp quotes it in the tool error between `<<<BEGIN UNTRUSTED SERVER TEXT` and `END UNTRUSTED SERVER TEXT>>>` lines, on one line (line breaks flattened, `<` / `>` replaced so it can not close the quote) and cut to 1024 characters, after its own summary of the problem.
+
+In degraded mode no database connection is made (after a configuration or host error none was made at all; after a refusal only the privilege check's own connection), DBHub is not started, and the tool arguments are not looked at. The message never contains the password, and echoes no configuration values. The server exits with code 2 when the client closes the connection. Fix the connection's settings and restart the agent session; db-mcp reads its configuration only at startup.
 
 A Node.js older than 22.5 is the one startup error that still exits immediately (code 2, message on stderr): the server can not run at all.
 
@@ -167,6 +169,8 @@ Results and errors are DBHub's JSON format. Connection problems come back as a t
 
 `DATETIME` and `DATE` values come back exactly as stored, as ISO strings with a trailing `Z`: a `DATETIME` `2026-12-01 21:23:00` is returned as `"2026-12-01T21:23:00.000Z"` and a `DATE` `2026-12-01` as `"2026-12-01T00:00:00.000Z"`, whatever the time zone of the agent's machine. These columns have no time zone, so the digits are the server's wall-clock time; **the `Z` is not a claim that the value is UTC**. (db-mcp sets the MySQL driver's `timezone` to `Z`; up to 0.1.0 the driver used the agent machine's local zone, so on a +08:00 machine `21:23` came back as `13:23Z` and dates as the previous day.)
 
+Both tool descriptions start with a note saying this ("DATETIME and DATE values are returned with the digits stored in the database and a trailing "Z" that is only formatting: they have no time zone, so do not convert them to another time zone. ..."), so that the model does not convert them to the user's zone (which would bring the shift back). It is DBHub's source `description`, which DBHub puts in front of the tool descriptions.
+
 `TIMESTAMP` values are converted by the server to the session time zone, which db-mcp leaves at the server's default (it does not set `time_zone`, so `NOW()`, `CURDATE()` and comparisons with `DATETIME` columns behave as in any other client). They are returned with the digits a MySQL client using the server's default time zone shows, again with a cosmetic `Z`. They are the true UTC instant only when the server's time zone is UTC (`SELECT @@session.time_zone, @@system_time_zone` tells you). For an unambiguous instant, ask for it in the query: `UNIX_TIMESTAMP(ts)` returns seconds since the epoch (UTC).
 
 ### Query timeout and `SLEEP()`
@@ -214,8 +218,8 @@ Releases are serialized (`concurrency` with `queue: max`): if a run's `publish` 
 - 连接从 **Agent 所在机器**发起，数据库需能从公网访问；请保持默认的 `DB_SSLMODE=verify-full`。内网、回环、云元数据地址会被拒绝。
 - 查询结果会进入模型上下文（发往模型服务商，可能留在对话记录里），注意个人信息。
 - 密码以明文保存在 Agent 机器的 MCP 配置里；不要在聊天里发送数据库密码。
-- **配置错误不再退出**（0.1.1 起）：环境变量无效、`DB_HOST` 是 IP 却用 `verify-full`、内网/回环/元数据地址、域名解析失败，以及 `refuse` 模式下权限检查不通过（含连接或 TLS 失败）时，db-mcp 仍列出 `execute_sql` 和 `search_objects`，但每次调用都返回 `CONFIG_ERROR`，说明问题和修改方法（例如"使用证书上的主机名"、"不允许内网地址"）；同时写入 stderr。此时不连接数据库、不启动 DBHub，消息中不含密码。修改连接配置后重启 Agent 会话。
-- **日期时间**：`DATETIME`、`DATE` 按存储的数字原样返回，带一个无实际含义的 `Z`（如 `21:23` 返回 `2026-12-01T21:23:00.000Z`，与 Agent 机器的时区无关；末尾的 `Z` 不代表 UTC）。`TIMESTAMP` 按服务器默认会话时区显示（db-mcp 不修改 `time_zone`），只有服务器时区为 UTC 时才是真正的 UTC 时间。
+- **配置错误不再退出**（0.1.1 起）：环境变量无效、`DB_HOST` 是 IP 却用 `verify-full`、内网/回环/元数据地址、域名解析失败，以及 `refuse` 模式下权限检查不通过（含连接或 TLS 失败）时，db-mcp 仍列出 `execute_sql` 和 `search_objects`，但每次调用都返回 `CONFIG_ERROR`，说明问题和修改方法（例如"使用证书上的主机名"、"不允许内网地址"）；同时写入 stderr。此时不连接数据库、不启动 DBHub，消息中不含密码，也不回显任何配置值；MCP `initialize` 的 `instructions` 只有一句固定的话。`refuse` 时数据库服务器或驱动返回的文字视为不可信内容，压成一行、截到 1024 个字符，并放在 `<<<BEGIN UNTRUSTED SERVER TEXT` / `END UNTRUSTED SERVER TEXT>>>` 之间。修改连接配置后重启 Agent 会话。
+- **日期时间**：`DATETIME`、`DATE` 按存储的数字原样返回，带一个无实际含义的 `Z`（如 `21:23` 返回 `2026-12-01T21:23:00.000Z`，与 Agent 机器的时区无关；末尾的 `Z` 不代表 UTC；两个工具的描述开头也写明了这一点，提醒模型不要换算时区）。`TIMESTAMP` 按服务器默认会话时区显示（db-mcp 不修改 `time_zone`），只有服务器时区为 UTC 时才是真正的 UTC 时间。
 - **查询超时与 `SLEEP()`**：超过 30 秒的查询通常返回超时错误（MySQL 3024）；但单独的 `SELECT SLEEP(n)` 被中断时按 MySQL 的规定返回 `1` 而不报错。
 
 ## License
