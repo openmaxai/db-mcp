@@ -6,7 +6,7 @@
  */
 import mysql from 'mysql2/promise';
 import { afterEach, beforeAll, describe, expect, inject, it } from 'vitest';
-import { startupExit } from './helpers.js';
+import { degradedError, startupExit } from './helpers.js';
 
 const info = inject('mariadb');
 const enabled = process.env.DB_MCP_IT === '1' && info !== null;
@@ -76,7 +76,7 @@ describe.skipIf(!enabled)('db-mcp against MariaDB', () => {
 
     const r = await startupExit({ ...env(), DB_MCP_GRANT_CHECK: 'refuse' });
     expect(r.started).toBe(false);
-    expect(r.code).toBe(2);
+    expect(degradedError(r)).toContain('(granted to PUBLIC)');
     expect(r.stderr).toContain(`privileges beyond read-only: INSERT ON \`${db}\`.* (granted to PUBLIC), DELETE ON \`${db}\`.* (granted to PUBLIC)`);
     expect(r.stderr).not.toContain('starting DBHub');
     expect(r.stderr).not.toContain(info!.ro.password);

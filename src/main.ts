@@ -1,6 +1,8 @@
 import { isIP } from 'node:net';
+import type { Readable, Writable } from 'node:stream';
 import { ConfigError, describeConfig, loadConfig } from './config.js';
-import { runGrantCheck, type FetchGrants } from './grants.js';
+import { configErrorMessage, serveConfigError, type Problem } from './degraded.js';
+import { checkGrants, type FetchGrants } from './grants.js';
 import { HostRejectedError, checkHost, pinnableAddress, systemLookup, type LookupFn } from './host-guard.js';
 import { launchDbhub, resolveDbhub, writeConfig } from './launcher.js';
 import { log } from './logger.js';
@@ -21,6 +23,28 @@ export interface MainOptions {
   allowPrivateHosts?: boolean;
   /** Replaces the SHOW GRANTS round trip. ONLY for unit tests; the bin never sets it. */
   fetchGrants?: FetchGrants;
+  /** MCP client streams for degraded mode (default process.stdin / process.stdout). For unit tests. */
+  stdin?: Readable;
+  stdout?: Writable;
+}
+
+/** Exit code after degraded mode ends (the client closed stdin): the configuration was not usable. */
+export const CONFIG_ERROR_EXIT = 2;
+
+/**
+ * Degraded mode (degraded.ts): the startup problem has been logged; serve it
+ * to the MCP client as a CONFIG_ERROR tool error until the client closes
+ * stdin. No database connection is made and DBHub is not started.
+ */
+async function degraded(problem: Problem, opts: MainOptions): Promise<number> {
+  log.warn('degraded mode: db-mcp lists its tools but answers every call with CONFIG_ERROR; no database connection is made');
+  await serveConfigError({
+    input: opts.stdin ?? process.stdin,
+    output: opts.stdout ?? process.stdout,
+    message: configErrorMessage(problem),
+    log,
+  });
+  return CONFIG_ERROR_EXIT;
 }
 
 /**
@@ -47,7 +71,12 @@ export async function resolveConnectHost(host: string, opts: Pick<MainOptions, '
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
 const SIGNAL_EXIT: Record<string, number> = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
 
-/** Run db-mcp until DBHub exits. Resolves to the process exit code. */
+/**
+ * Run db-mcp until DBHub exits. Resolves to the process exit code. On a
+ * configuration, host or (under refuse) privilege-check error it serves
+ * degraded mode instead and resolves to CONFIG_ERROR_EXIT once the client
+ * closes stdin.
+ */
 export async function main(opts: MainOptions = {}): Promise<number> {
   const env = opts.env ?? process.env;
   registerSecret(env.DB_PASSWORD);
@@ -58,7 +87,8 @@ export async function main(opts: MainOptions = {}): Promise<number> {
   } catch (err) {
     if (err instanceof ConfigError) {
       log.error(err.message);
-      return 2;
+      // agentMessage: the problems without echoed environment values.
+      return degraded({ summary: err.agentMessage }, opts);
     }
     throw err;
   }
@@ -69,7 +99,8 @@ export async function main(opts: MainOptions = {}): Promise<number> {
   } catch (err) {
     if (err instanceof HostRejectedError) {
       log.error(err.message);
-      return 2;
+      // db-mcp's own text: the validated DB_HOST, resolved addresses and a DNS error code.
+      return degraded({ summary: err.message }, opts);
     }
     throw err;
   }
@@ -82,9 +113,11 @@ export async function main(opts: MainOptions = {}): Promise<number> {
   }
 
   // The account's privileges are the hard write boundary: check them before
-  // DBHub starts (default warn logs once; exit 2 only under the opt-in
-  // DB_MCP_GRANT_CHECK=refuse, see grants.ts).
-  if (!(await runGrantCheck(cfg, connectHost, log, opts.fetchGrants))) return 2;
+  // DBHub starts (default warn logs once; under the opt-in
+  // DB_MCP_GRANT_CHECK=refuse DBHub is not started and the refusal is served
+  // in degraded mode, see grants.ts).
+  const grants = await checkGrants(cfg, connectHost, log, opts.fetchGrants);
+  if (!grants.start) return degraded(grants.refusal ?? { summary: 'The privilege check refused the database account.' }, opts);
 
   const dbhub = resolveDbhub();
   const prepared = writeConfig(cfg, { connectHost, version: VERSION });
