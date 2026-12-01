@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { INSTRUCTIONS } from '../../src/degraded.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const runner = path.join(here, 'runner.mjs');
@@ -89,6 +90,8 @@ export interface StartupResult {
   tools?: string[];
   /** Degraded mode: the `error` of the CONFIG_ERROR tool result for execute_sql (undefined if none). */
   configError?: string;
+  /** The `instructions` of the initialize result, if any. */
+  instructions?: string;
   /** Everything the server wrote to stdout. */
   stdout: string;
 }
@@ -134,6 +137,7 @@ export function startupExit(env: Record<string, string>, timeoutMs = 30_000, ent
       clearTimeout(timer);
       let tools: string[] | undefined;
       let configError: string | undefined;
+      let instructions: string | undefined;
       for (const line of out.split('\n').filter((l) => l.trim())) {
         let m: any;
         try {
@@ -141,6 +145,7 @@ export function startupExit(env: Record<string, string>, timeoutMs = 30_000, ent
         } catch {
           continue;
         }
+        if (m.id === 1) instructions = m.result?.instructions;
         if (m.id === 2) tools = m.result?.tools?.map((t: { name: string }) => t.name);
         if (m.id === 3 && m.result?.isError) {
           try {
@@ -151,7 +156,7 @@ export function startupExit(env: Record<string, string>, timeoutMs = 30_000, ent
           }
         }
       }
-      resolve({ code: started ? null : code, stderr: err, started, tools, configError, stdout: out });
+      resolve({ code: started ? null : code, stderr: err, started, tools, configError, instructions, stdout: out });
     });
   });
 }
@@ -161,6 +166,7 @@ export function degradedError(r: StartupResult): string {
   if (r.started) throw new Error(`expected degraded mode, but DBHub started:\n${r.stderr}`);
   if (r.code !== 2) throw new Error(`expected exit 2 after degraded mode, got ${r.code}:\n${r.stderr}`);
   if (JSON.stringify(r.tools) !== JSON.stringify(['execute_sql', 'search_objects'])) throw new Error(`degraded tools/list returned ${JSON.stringify(r.tools)}`);
+  if (r.instructions !== INSTRUCTIONS) throw new Error(`degraded initialize instructions are not the fixed sentence: ${JSON.stringify(r.instructions)}`);
   if (r.configError === undefined) throw new Error(`no CONFIG_ERROR tool result on stdout:\n${r.stdout}`);
   return r.configError;
 }

@@ -46,6 +46,18 @@ export function sourceId(host: string): string {
  */
 export const MYSQL_TIMEZONE = 'Z';
 
+/**
+ * DBHub's source `description`, which DBHub puts in front of both tool
+ * descriptions (single source). It tells the model what the trailing Z of
+ * DATETIME / DATE values means: with MYSQL_TIMEZONE they carry the stored
+ * digits, and a model that took the Z for UTC and converted it to the
+ * user's zone would bring back the shift MYSQL_TIMEZONE removed (QA #6).
+ * Fixed text (no `${`, which DBHub would interpolate).
+ */
+export const SOURCE_DESCRIPTION =
+  'DATETIME and DATE values are returned with the digits stored in the database and a trailing "Z" that is only formatting: ' +
+  'they have no time zone, so do not convert them to another time zone. TIMESTAMP values are in the server\'s default session time zone.';
+
 export const GUARDRAILS = Object.freeze({
   /** execute_sql only runs statements DBHub classifies as read-only, inside a read-only transaction. */
   readonly: true,
@@ -124,6 +136,7 @@ export function buildToml(cfg: Config, opts: TomlOptions = {}): string {
     '',
     '[[sources]]',
     `id = ${tomlString(id)}`,
+    `description = ${tomlString(SOURCE_DESCRIPTION)}`,
     `type = ${tomlString(cfg.type)}`,
     `host = ${tomlString(host)}`,
     `port = ${cfg.port}`,

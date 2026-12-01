@@ -192,6 +192,10 @@ function degradedSmoke(dbhubTools) {
     }
     const init = replies.get(1)?.result;
     if (!init?.capabilities?.tools || init.protocolVersion !== '2025-06-18') { fail(`degraded: bad initialize: ${JSON.stringify(replies.get(1))}`); return; }
+    // instructions: db-mcp's fixed sentence only, never the problem text.
+    if (typeof init.instructions !== 'string' || !init.instructions.includes('CONFIG_ERROR') || /10\.0\.0\.7|private/.test(init.instructions)) {
+      fail(`degraded: initialize instructions carry problem text: ${JSON.stringify(init.instructions)}`); return;
+    }
     const tools = replies.get(2)?.result?.tools;
     if (JSON.stringify(tools) !== JSON.stringify(dbhubTools)) {
       fail(`degraded: tools/list differs from DBHub's:\n${JSON.stringify(tools)}\n${JSON.stringify(dbhubTools)}`); return;

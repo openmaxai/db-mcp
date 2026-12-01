@@ -292,12 +292,38 @@ export interface GrantCheckLog {
 const FIX_HINT =
   'Connect with an account that has only SELECT and SHOW VIEW on the database (README: "Create a read-only account")';
 
+/**
+ * A refusal as shown to the agent (degraded mode). `summary` is written by
+ * db-mcp only; `serverText` is what the database server (or anything on the
+ * network before TLS is verified) and the driver said: error messages,
+ * privilege scopes, role names. It is untrusted and must be quoted, bounded
+ * and kept out of anything the client may treat as instructions.
+ */
+export interface Refusal {
+  summary: string;
+  serverText: string;
+}
+
 export interface GrantCheckOutcome {
   /** True if DBHub may start. */
   start: boolean;
-  /** Under refuse, why the check refused (the text that was logged); undefined when start is true. */
-  refusal?: string;
+  /** Under refuse, why the check refused; undefined when start is true. The full text went to stderr. */
+  refusal?: Refusal;
 }
+
+/** An error code that is safe to show as db-mcp text (driver / Node codes such as ER_ACCESS_DENIED_ERROR, ECONNREFUSED). */
+const SAFE_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
+
+const REFUSE_FETCH_SUMMARY =
+  'DB_MCP_GRANT_CHECK=refuse: db-mcp could not check the database account\'s privileges, so it does not start the database tools. ' +
+  'Connecting to the database or reading its grants failed (for example a wrong user name or password, a server certificate that does not verify ' +
+  'against DB_HOST, or a server that is not reachable from this machine). Check the connection settings and that the server is reachable.';
+
+const REFUSE_GRANTS_SUMMARY =
+  'DB_MCP_GRANT_CHECK=refuse: the database account has privileges beyond read-only (SELECT, SHOW VIEW, SHOW DATABASES, USAGE), ' +
+  'or its privileges could not be fully verified (role grants, server-wide mandatory_roles, unrecognised SHOW GRANTS output), ' +
+  'so db-mcp does not start the database tools. Connect with an account that has only SELECT and SHOW VIEW on the database ' +
+  '(README: "Create a read-only account"), granted directly rather than through a role.';
 
 /**
  * Run the check and log the outcome. Returns true if db-mcp may start.
@@ -334,7 +360,9 @@ export async function checkGrants(
     const why = [e.code, e.message].filter(Boolean).join(': ') || String(err);
     const m = `Could not check the database account's privileges (${why}). ${outcome}`;
     report(m);
-    return refuse ? { start: false, refusal: m } : { start: true };
+    if (!refuse) return { start: true };
+    const code = e.code && SAFE_CODE.test(e.code) ? ` (error code ${e.code})` : '';
+    return { start: false, refusal: { summary: `${REFUSE_FETCH_SUMMARY}${code}`, serverText: why } };
   }
 
   const a = analyzeGrants(info.grants, info.mandatoryRoles);
@@ -347,5 +375,5 @@ export async function checkGrants(
   if (a.unverifiable.length) parts.push(`The account's privileges could not be fully verified: ${a.unverifiable.join('; ')}.`);
   const m = `${parts.join(' ')} ${outcome} ${FIX_HINT}${refuse ? ', or set DB_MCP_GRANT_CHECK=warn to start anyway' : ', or set DB_MCP_GRANT_CHECK=refuse to refuse such accounts'}.`;
   report(m);
-  return refuse ? { start: false, refusal: m } : { start: true };
+  return refuse ? { start: false, refusal: { summary: REFUSE_GRANTS_SUMMARY, serverText: parts.join(' ') } } : { start: true };
 }

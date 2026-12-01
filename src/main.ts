@@ -1,7 +1,7 @@
 import { isIP } from 'node:net';
 import type { Readable, Writable } from 'node:stream';
 import { ConfigError, describeConfig, loadConfig } from './config.js';
-import { configErrorMessage, serveConfigError } from './degraded.js';
+import { configErrorMessage, serveConfigError, type Problem } from './degraded.js';
 import { checkGrants, type FetchGrants } from './grants.js';
 import { HostRejectedError, checkHost, pinnableAddress, systemLookup, type LookupFn } from './host-guard.js';
 import { launchDbhub, resolveDbhub, writeConfig } from './launcher.js';
@@ -36,7 +36,7 @@ export const CONFIG_ERROR_EXIT = 2;
  * to the MCP client as a CONFIG_ERROR tool error until the client closes
  * stdin. No database connection is made and DBHub is not started.
  */
-async function degraded(problem: string, opts: MainOptions): Promise<number> {
+async function degraded(problem: Problem, opts: MainOptions): Promise<number> {
   log.warn('degraded mode: db-mcp lists its tools but answers every call with CONFIG_ERROR; no database connection is made');
   await serveConfigError({
     input: opts.stdin ?? process.stdin,
@@ -87,7 +87,8 @@ export async function main(opts: MainOptions = {}): Promise<number> {
   } catch (err) {
     if (err instanceof ConfigError) {
       log.error(err.message);
-      return degraded(err.message, opts);
+      // agentMessage: the problems without echoed environment values.
+      return degraded({ summary: err.agentMessage }, opts);
     }
     throw err;
   }
@@ -98,7 +99,8 @@ export async function main(opts: MainOptions = {}): Promise<number> {
   } catch (err) {
     if (err instanceof HostRejectedError) {
       log.error(err.message);
-      return degraded(err.message, opts);
+      // db-mcp's own text: the validated DB_HOST, resolved addresses and a DNS error code.
+      return degraded({ summary: err.message }, opts);
     }
     throw err;
   }
@@ -115,7 +117,7 @@ export async function main(opts: MainOptions = {}): Promise<number> {
   // DB_MCP_GRANT_CHECK=refuse DBHub is not started and the refusal is served
   // in degraded mode, see grants.ts).
   const grants = await checkGrants(cfg, connectHost, log, opts.fetchGrants);
-  if (!grants.start) return degraded(grants.refusal ?? 'The privilege check refused the database account.', opts);
+  if (!grants.start) return degraded(grants.refusal ?? { summary: 'The privilege check refused the database account.' }, opts);
 
   const dbhub = resolveDbhub();
   const prepared = writeConfig(cfg, { connectHost, version: VERSION });

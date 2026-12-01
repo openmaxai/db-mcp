@@ -1,7 +1,7 @@
 import toml from '@iarna/toml';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../../src/config.js';
-import { GUARDRAILS, MYSQL_TIMEZONE, buildToml, dbhubHost, sourceId, tomlString } from '../../src/toml.js';
+import { GUARDRAILS, MYSQL_TIMEZONE, SOURCE_DESCRIPTION, buildToml, dbhubHost, sourceId, tomlString } from '../../src/toml.js';
 
 const PASSWORD = `p@ss:/#'"w0rd\${HOME}\\`;
 const cfg = loadConfig({
@@ -47,6 +47,7 @@ describe('buildToml', () => {
     expect(doc.sources).toHaveLength(1);
     expect(doc.sources[0]).toEqual({
       id: 'db.example.com',
+      description: SOURCE_DESCRIPTION,
       type: 'mysql',
       host: 'db.example.com',
       port: 3306,
@@ -157,5 +158,13 @@ describe('sourceId', () => {
     expect(sourceId('a${DB_PASSWORD}"b\nc')).toBe('a__DB_PASSWORD__b_c');
     expect(sourceId('')).toBe('database');
     expect(sourceId('x'.repeat(300))).toHaveLength(253);
+  });
+});
+
+describe('SOURCE_DESCRIPTION (tells the model the Z of DATETIME / DATE is formatting only)', () => {
+  it('says so, and is fixed text DBHub will not interpolate', () => {
+    expect(SOURCE_DESCRIPTION).toMatch(/DATETIME and DATE/);
+    expect(SOURCE_DESCRIPTION).toMatch(/do not convert them to another time zone/);
+    expect(SOURCE_DESCRIPTION).not.toContain('${');
   });
 });

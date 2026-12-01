@@ -210,6 +210,44 @@ describe('DB_HOST syntax', () => {
     expect(p[0]).not.toContain('hunter2');
   });
 
+  it('never echoes a URL-shaped or "@" DB_HOST, even when the password has "/" or "@" (stderr and agent text)', () => {
+    for (const [host, secret] of [
+      ['mysql://app:Hunter/2pass@db.example.com:3306/shop', 'Hunter/2pass'],
+      ['mysql://app:p@ss@db.example.com/shop', 'p@ss'],
+      ['MYSQL://app:x/y@z@db.example.com', 'x/y@z'],
+      ['mysql://db.example.com/shop?user=app&password=Hunter2', 'Hunter2'],
+      ['//app:Hunter/2@db.example.com', 'Hunter/2'],
+      ['app:Hunter/2pass@db.example.com', 'Hunter/2pass'],
+      ['@Hunter2pass', 'Hunter2pass'],
+    ]) {
+      let err: ConfigError | undefined;
+      try {
+        loadConfig({ ...base, DB_HOST: host, DB_PASSWORD: 'unrelated' });
+      } catch (e) {
+        err = e as ConfigError;
+      }
+      expect(err, host).toBeInstanceOf(ConfigError);
+      for (const out of [err!.message, err!.agentMessage]) {
+        expect(out, host).not.toContain(secret);
+        expect(out, host).not.toContain(host);
+      }
+    }
+  });
+
+  it('agent text drops every "(got ...)" echo; stderr keeps the masked echo', () => {
+    let err: ConfigError | undefined;
+    try {
+      loadConfig({ DB_HOST: 'db example', DB_NAME: 'x', DB_USER: 'u', DB_PASSWORD: 'pw', DB_PORT: 'abc', DB_SSLMODE: 'nope', DB_TYPE: 'oracle', DB_MCP_GRANT_CHECK: 'maybe' });
+    } catch (e) {
+      err = e as ConfigError;
+    }
+    expect(err!.problems.filter((p) => p.includes('(got '))).toHaveLength(5);
+    expect(err!.agentProblems).toHaveLength(err!.problems.length);
+    expect(err!.agentMessage).not.toContain('(got ');
+    for (const v of ['db example', 'abc', 'nope', 'oracle', 'maybe']) expect(err!.agentMessage).not.toContain(`"${v}"`);
+    expect(err!.agentMessage).toContain('DB_PORT must be an integer between 1 and 65535');
+  });
+
   it('rejects user@host, host:port, IPv6 literals and junk', () => {
     expect(hostSyntaxProblem('root@db.example.com')).toMatch(/must not contain "@"/);
     expect(hostSyntaxProblem('db.example.com:3306')).toMatch(/set DB_PORT instead/);

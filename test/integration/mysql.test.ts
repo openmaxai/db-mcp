@@ -229,12 +229,15 @@ describe.skipIf(!enabled)('db-mcp against MySQL 8', () => {
   it('⑥ wrong password and unreachable address: readable tool errors by default (warn), CONFIG_ERROR under refuse', async () => {
     const wrong = envFor({ user: info!.ro.user, password: 'definitely-wrong' });
     const r1 = await startupExit({ ...wrong, DB_MCP_GRANT_CHECK: 'refuse' });
-    expect(degradedError(r1)).toMatch(/Could not check the database account's privileges \(ER_ACCESS_DENIED_ERROR/);
+    const t1 = degradedError(r1);
+    expect(t1).toMatch(/could not check the database account's privileges.*\(error code ER_ACCESS_DENIED_ERROR\)/s);
+    expect(t1).toMatch(/UNTRUSTED SERVER TEXT[^\n]*\nER_ACCESS_DENIED_ERROR: Access denied for user/);
+    expect(t1).not.toMatch(/DB_MCP_GRANT_CHECK=warn|start anyway/);
     expect(r1.stderr).toMatch(/Could not check the database account's privileges \(ER_ACCESS_DENIED_ERROR/);
     expect(r1.stderr).not.toContain('definitely-wrong');
     expect(r1.stdout).not.toContain('definitely-wrong');
     const r2 = await startupExit({ ...envFor(info!.ro), DB_PORT: '1', DB_MCP_GRANT_CHECK: 'refuse' });
-    expect(degradedError(r2)).toMatch(/Could not check the database account's privileges \(ECONNREFUSED/);
+    expect(degradedError(r2)).toMatch(/could not check the database account's privileges.*\(error code ECONNREFUSED\)/s);
     expect(r2.stderr).toMatch(/Could not check the database account's privileges \(ECONNREFUSED/);
 
     const bad = await startServer(wrong);

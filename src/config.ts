@@ -106,10 +106,39 @@ export const DEFAULTS = {
 };
 
 export class ConfigError extends Error {
-  constructor(public readonly problems: string[]) {
+  /**
+   * The same problems without the "(got ...)" echoes of environment values,
+   * for text that reaches the agent / model (degraded mode). A value pasted
+   * into the wrong variable may contain the password in a form the echo
+   * masking does not recognise; stderr keeps the (masked) echo.
+   */
+  public readonly agentProblems: string[];
+
+  constructor(
+    public readonly problems: string[],
+    agentProblems?: string[],
+  ) {
     super(`Invalid db-mcp configuration:\n  - ${problems.join('\n  - ')}`);
     this.name = 'ConfigError';
+    this.agentProblems = agentProblems ?? problems;
   }
+
+  /** Like message, built from agentProblems (no echoed values). */
+  get agentMessage(): string {
+    return `Invalid db-mcp configuration:\n  - ${this.agentProblems.join('\n  - ')}`;
+  }
+}
+
+/** A problem with an optional echo of the offending value (stderr only). */
+export interface Issue {
+  /** Agent-safe text: no environment value in it. */
+  text: string;
+  /** The value, already masked / bounded by shownWith(), appended as "(got ...)" on stderr only. */
+  got?: string;
+}
+
+function withGot(i: Issue): string {
+  return i.got === undefined ? i.text : `${i.text} (got ${i.got})`;
 }
 
 type Env = Record<string, string | undefined>;
@@ -142,18 +171,32 @@ const CONTROL_RE = /[\u0000-\u001f\u007f]/;
  * metadata addresses, DNS) happen in host-guard.ts.
  */
 export function hostSyntaxProblem(host: string, secret?: string): string | undefined {
+  const i = hostSyntaxIssue(host, secret);
+  return i && withGot(i);
+}
+
+/**
+ * hostSyntaxProblem as an Issue. A URL / DSN or anything with "@" is never
+ * echoed, not even masked: its user-info part may hold the password in any
+ * form (with "/" or "@" in it, percent-encoded, ...).
+ */
+export function hostSyntaxIssue(host: string, secret?: string): Issue | undefined {
   const shown = (v: string) => shownWith(secret, v);
-  if (host.length > 253) return 'DB_HOST is too long (max 253 characters)';
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(host)) {
-    return `DB_HOST must be a host name or IPv4 address, not a URL/DSN (got ${shown(host.replace(/\/\/[^@/]*@/, '//***@'))})`;
+  if (host.length > 253) return { text: 'DB_HOST is too long (max 253 characters)' };
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(host);
+  if (scheme || host.includes('://')) {
+    return {
+      text: 'DB_HOST must be a host name or IPv4 address, not a URL/DSN (put the user in DB_USER and the password in DB_PASSWORD)',
+      got: `a ${scheme ? `${scheme[1].toLowerCase()}://` : '"://"'} URL, not shown because it may contain the password`,
+    };
   }
-  if (host.includes('@')) return 'DB_HOST must not contain "@" (put the user in DB_USER and the password in DB_PASSWORD)';
+  if (host.includes('@')) return { text: 'DB_HOST must not contain "@" (put the user in DB_USER and the password in DB_PASSWORD)' };
   if (isIP(host) === 6 || host.startsWith('[')) {
-    return 'DB_HOST: IPv6 address literals are not supported; use a host name (it may resolve to IPv6)';
+    return { text: 'DB_HOST: IPv6 address literals are not supported; use a host name (it may resolve to IPv6)' };
   }
-  if (/:\d+$/.test(host)) return `DB_HOST must not include a port; set DB_PORT instead (got ${shown(host)})`;
+  if (/:\d+$/.test(host)) return { text: 'DB_HOST must not include a port; set DB_PORT instead', got: shown(host) };
   if (isIP(host) === 4) return undefined;
-  if (!HOSTNAME_RE.test(host)) return `DB_HOST is not a valid host name (got ${shown(host)})`;
+  if (!HOSTNAME_RE.test(host)) return { text: 'DB_HOST is not a valid host name', got: shown(host) };
   return undefined;
 }
 
@@ -200,25 +243,35 @@ export function parseCaBundle(raw: string): { certs: string[] } | { problem: str
 /** Parse and validate config. Never includes the password in any message. */
 export function loadConfig(env: Env = process.env): Config {
   const problems: string[] = [];
+  const agentProblems: string[] = [];
   const shown = (v: string) => shownWith(env.DB_PASSWORD, v);
+  /** Record a problem: with the masked echo for stderr, without it for the agent. */
+  const add = (text: string, value?: string) => {
+    const i: Issue = value === undefined ? { text } : { text, got: shown(value) };
+    problems.push(withGot(i));
+    agentProblems.push(i.text);
+  };
 
   const typeRaw = (str(env, 'DB_TYPE') ?? DEFAULTS.type).toLowerCase();
   let type: DbType = DEFAULTS.type;
   if (typeRaw in DB_TYPES) {
     type = typeRaw as DbType;
     if (!DB_TYPES[type].supported) {
-      problems.push(`DB_TYPE=${typeRaw} is not supported in this version of db-mcp (supported: ${supportedTypes().join(', ')})`);
+      add(`DB_TYPE=${typeRaw} is not supported in this version of db-mcp (supported: ${supportedTypes().join(', ')})`);
     }
   } else {
-    problems.push(`DB_TYPE must be one of ${supportedTypes().join(' | ')} (got ${shown(typeRaw)})`);
+    add(`DB_TYPE must be one of ${supportedTypes().join(' | ')}`, typeRaw);
   }
 
   const host = str(env, 'DB_HOST');
   if (!host) {
-    problems.push('DB_HOST is required (the public host name or IP address of your database)');
+    add('DB_HOST is required (the public host name or IP address of your database)');
   } else {
-    const p = hostSyntaxProblem(host, env.DB_PASSWORD);
-    if (p) problems.push(p);
+    const i = hostSyntaxIssue(host, env.DB_PASSWORD);
+    if (i) {
+      problems.push(withGot(i));
+      agentProblems.push(i.text);
+    }
   }
 
   let port: number = DB_TYPES[type].defaultPort;
@@ -226,24 +279,24 @@ export function loadConfig(env: Env = process.env): Config {
   if (portRaw !== undefined) {
     const n = Number(portRaw);
     if (!/^\d+$/.test(portRaw) || !Number.isInteger(n) || n < 1 || n > 65535) {
-      problems.push(`DB_PORT must be an integer between 1 and 65535 (got ${shown(portRaw)})`);
+      add('DB_PORT must be an integer between 1 and 65535', portRaw);
     } else {
       port = n;
     }
   }
 
   const database = str(env, 'DB_NAME');
-  if (!database) problems.push('DB_NAME is required (the database / schema to query)');
-  else if (CONTROL_RE.test(database)) problems.push('DB_NAME must not contain control characters');
+  if (!database) add('DB_NAME is required (the database / schema to query)');
+  else if (CONTROL_RE.test(database)) add('DB_NAME must not contain control characters');
 
   const user = str(env, 'DB_USER');
-  if (!user) problems.push('DB_USER is required (use a read-only database account)');
-  else if (CONTROL_RE.test(user)) problems.push('DB_USER must not contain control characters');
+  if (!user) add('DB_USER is required (use a read-only database account)');
+  else if (CONTROL_RE.test(user)) add('DB_USER must not contain control characters');
 
   // Do not trim the password: leading/trailing spaces may be significant.
   const password = env.DB_PASSWORD;
   if (password === undefined || password === '') {
-    problems.push('DB_PASSWORD is required (the password of the read-only database account)');
+    add('DB_PASSWORD is required (the password of the read-only database account)');
   }
 
   const sslRaw = (str(env, 'DB_SSLMODE') ?? DEFAULTS.sslmode).toLowerCase();
@@ -251,21 +304,21 @@ export function loadConfig(env: Env = process.env): Config {
   if ((SSL_MODES as readonly string[]).includes(sslRaw)) {
     sslmode = sslRaw as SslMode;
   } else if (sslRaw === 'require') {
-    problems.push(REQUIRE_UNSUPPORTED);
+    add(REQUIRE_UNSUPPORTED);
   } else {
-    problems.push(`DB_SSLMODE must be one of ${SSL_MODES.join(' | ')} (got ${shown(sslRaw)})`);
+    add(`DB_SSLMODE must be one of ${SSL_MODES.join(' | ')}`, sslRaw);
   }
 
-  if (sslmode === 'verify-full' && host && isIP(host.replace(/\.$/, ''))) problems.push(VERIFY_NEEDS_HOST_NAME);
+  if (sslmode === 'verify-full' && host && isIP(host.replace(/\.$/, ''))) add(VERIFY_NEEDS_HOST_NAME);
 
   let sslCa: string[] | undefined;
   const caRaw = str(env, 'DB_SSL_CA');
   if (caRaw !== undefined) {
     if (sslmode === 'disable') {
-      problems.push('DB_SSL_CA is set but DB_SSLMODE=disable: remove DB_SSL_CA, or use DB_SSLMODE=verify-full');
+      add('DB_SSL_CA is set but DB_SSLMODE=disable: remove DB_SSL_CA, or use DB_SSLMODE=verify-full');
     } else {
       const r = parseCaBundle(caRaw);
-      if ('problem' in r) problems.push(r.problem);
+      if ('problem' in r) add(r.problem);
       else sslCa = r.certs;
     }
   }
@@ -273,9 +326,9 @@ export function loadConfig(env: Env = process.env): Config {
   const grantRaw = (str(env, 'DB_MCP_GRANT_CHECK') ?? DEFAULT_GRANT_CHECK).toLowerCase();
   let grantCheck: GrantCheckMode = DEFAULT_GRANT_CHECK;
   if ((GRANT_CHECK_MODES as readonly string[]).includes(grantRaw)) grantCheck = grantRaw as GrantCheckMode;
-  else problems.push(`DB_MCP_GRANT_CHECK must be one of ${GRANT_CHECK_MODES.join(' | ')} (got ${shown(grantRaw)})`);
+  else add(`DB_MCP_GRANT_CHECK must be one of ${GRANT_CHECK_MODES.join(' | ')}`, grantRaw);
 
-  if (problems.length) throw new ConfigError(problems);
+  if (problems.length) throw new ConfigError(problems, agentProblems);
 
   return { type, host: host!, port, database: database!, user: user!, password: password!, sslmode, ...(sslCa ? { sslCa } : {}), grantCheck };
 }
